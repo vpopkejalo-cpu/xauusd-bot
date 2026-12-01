@@ -42,6 +42,7 @@ from config import (
     ATR_PERIOD,
     NEWS_FILTER_ENABLED,
     DEMO_MODE,
+    DEMO_SIGNAL_GUARD_ENABLED,
     KILL_SWITCH_ENABLED,
     KILL_SWITCH_MAX_DAILY_SIGNALS,
     TELEGRAM_BOT_TOKEN,
@@ -177,7 +178,8 @@ def main():
     init_db()
     logging.getLogger().addHandler(DatabaseRuntimeLogHandler())
     log_operational_event("process_started", "main", {"symbols": list(SYMBOLS), "timeframe": TIMEFRAME,
-                                                        "demo_mode": DEMO_MODE, "kill_switch_enabled": KILL_SWITCH_ENABLED})
+                                                        "demo_mode": DEMO_MODE, "kill_switch_enabled": KILL_SWITCH_ENABLED,
+                                                        "demo_signal_guard_enabled": DEMO_SIGNAL_GUARD_ENABLED})
 
     # 3. Запуск веб-сервера для удержания облака
     start_health_server()
@@ -235,6 +237,14 @@ def main():
     last_market_state = None
     symbols_without_fresh_data = set()
     last_kill_switch_alert_sent = False
+    signal_guard_enabled = DEMO_SIGNAL_GUARD_ENABLED if DEMO_MODE else KILL_SWITCH_ENABLED
+    logger.info(
+        "Signal guard: %s (mode=%s, demo_guard=%s, live_kill_switch=%s); candle diagnostics remain enabled",
+        "enabled" if signal_guard_enabled else "disabled",
+        "DEMO" if DEMO_MODE else "LIVE",
+        DEMO_SIGNAL_GUARD_ENABLED,
+        KILL_SWITCH_ENABLED,
+    )
 
     logger.info(f"Основной цикл запущен. Мониторинг каждые {POLL_INTERVAL_SECONDS} сек. 24/7.")
 
@@ -257,21 +267,21 @@ def main():
             ks_active, ks_reason = is_kill_switch_active()
 
             # Если Kill Switch еще не был зафиксирован в БД, оцениваем дневные показатели
-            if not ks_active and KILL_SWITCH_ENABLED and not DEMO_MODE:
+            if not ks_active and signal_guard_enabled:
                 should_trigger, trigger_reason = evaluate_kill_switch(daily_stats)
                 if should_trigger:
                     trigger_kill_switch(trigger_reason)
-                    ks_active = True
-                    ks_reason = trigger_reason
-                    if not last_kill_switch_alert_sent:
+                    # Respect a manual override by checking the state actually stored in the DB.
+                    ks_active, ks_reason = is_kill_switch_active()
+                    if ks_active and not last_kill_switch_alert_sent:
                         try:
                             notifier.send_kill_switch_alert(trigger_reason, daily_stats)
                             last_kill_switch_alert_sent = True
                         except Exception as ex:
                             logger.error(f"Не удалось отправить уведомление о Kill Switch: {ex}")
 
-            if ks_active and not DEMO_MODE:
-                logger.info(f"🛑 Kill Switch активен: {ks_reason}. Генерация сигналов приостановлена. Анализ свечей продолжается 24/7.")
+            if ks_active and signal_guard_enabled:
+                logger.info(f"🛑 Ограничитель сигналов активен: {ks_reason}. Новые сигналы заблокированы; анализ свечей продолжается.")
             else:
                 last_kill_switch_alert_sent = False
 
@@ -394,6 +404,16 @@ def main():
                         }
                         candle_diagnostics["model_action"] = raw_action
 
+                        # Блокируем только новые сигналы. Анализ и запись свечей продолжаются.
+                        if ks_active and signal_guard_enabled:
+                            lock_reason = f"Ограничитель новых сигналов: {ks_reason}"
+                            log_candle_analysis(
+                                sym, close_p, "HOLD", 0.0,
+                                "🛑 Риск-лимит: новые сигналы приостановлены",
+                                lock_reason, model_snapshot_id, candle_diagnostics,
+                            )
+                            continue
+
                         # 3. ИНДИВИДУАЛЬНЫЙ ФИЛЬТР СЕССИИ И БОКОВИКА (ADX)
                         allowed, block_reason = check_asset_trading_allowed(sym, candle=latest_candle, check_time=now_utc)
                         if not allowed:
@@ -466,12 +486,12 @@ def main():
                             # 8.2. СТАРШИЙ ЧАСОВОЙ ТРЕНД (HTF H1 Proxy)
                             elif action == "BUY" and htf_trend < 0.0 and profile.get("strict_ema200", True):
                                 if prob < 0.72:
-                                    logger.info(f"[{sym}] BUY отклонен: старший часовой тренд H1 нисходящий (уверенность {prob:.1%} < 72%).")
+                                    logger.info(f"[{sym}] BUY отклонен: старший часовой тренд H1 нисходящий (оценка направления {prob:.1%} < 72%).")
                                     action = "HOLD"
                                     outcome_label = "❌ Против H1 тренда"
                             elif action == "SELL" and htf_trend > 0.0 and profile.get("strict_ema200", True):
                                 if prob < 0.72:
-                                    logger.info(f"[{sym}] SELL отклонен: старший часовой тренд H1 восходящий (уверенность {prob:.1%} < 72%).")
+                                    logger.info(f"[{sym}] SELL отклонен: старший часовой тренд H1 восходящий (оценка направления {prob:.1%} < 72%).")
                                     action = "HOLD"
                                     outcome_label = "❌ Против H1 тренда"
 

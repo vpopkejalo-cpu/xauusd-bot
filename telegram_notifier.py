@@ -899,7 +899,13 @@ W.onEvent('chatDataChanged',()=>{try{s=JSON.parse(W.chatData||'{}');render()}cat
         total = stats.get("total_signals", 0)
         wins = stats.get("wins", 0)
         losses = stats.get("losses", 0)
-        pnl = stats.get("net_pnl", 0.0)
+        actual_pnl_by_currency = stats.get("actual_pnl_by_currency") or {}
+        actual_usd = actual_pnl_by_currency.get("USD")
+        actual_pnl_line = (
+            f"• Записанный фактический P/L: <code>{actual_usd:+.2f} USD</code>\n"
+            if actual_usd is not None
+            else "• Фактический P/L в USD пока не записан.\n"
+        )
 
         msg = (
             "🛑 <b>АВАРИЙНЫЙ ТОРГОВЫЙ KILL SWITCH АКТИВИРОВАН!</b>\n"
@@ -909,8 +915,8 @@ W.onEvent('chatDataChanged',()=>{try{s=JSON.parse(W.chatData||'{}');render()}cat
             f"• Сигналов выдано: <b>{total}</b>\n"
             f"• Результаты: <b>{wins} TP</b> / <b>{losses} SL</b>\n"
             f"• Серия убытков: <b>{consecutive} подряд</b>\n"
-            f"• Дневной результат: <code>{pnl:+.2f} пунктов</code>\n\n"
-            "🛡 <b>Генерация новых сигналов приостановлена до 00:00 UTC</b> для надежной защиты депозита от неблагоприятного рынка и распила.\n\n"
+            f"{actual_pnl_line}\n"
+            "🛡 <b>Новые сигналы приостановлены до сброса дневного ограничения.</b> Анализ свечей продолжается. Уже открытые позиции ограничитель не закрывает.\n\n"
             "<i>Если вы уверены в рынке и хотите принудительно разблокировать бота, нажмите кнопку ниже:</i>"
         )
         markup = {

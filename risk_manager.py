@@ -21,7 +21,6 @@ from typing import Tuple, Dict, Any, Optional
 import pandas as pd
 
 from config import (
-    DEMO_MODE,
     MAX_PYRAMID_POSITIONS,
     ALLOW_HIGH_CONFIDENCE_AVERAGING,
     AVERAGING_MIN_PROBABILITY,
@@ -29,7 +28,6 @@ from config import (
     FILTER_ASIAN_SESSION,
     ASIAN_SESSION_START_HOUR,
     ASIAN_SESSION_END_HOUR,
-    KILL_SWITCH_ENABLED,
     KILL_SWITCH_MAX_CONSECUTIVE_LOSSES,
     KILL_SWITCH_MAX_DAILY_SIGNALS,
     KILL_SWITCH_MAX_DAILY_LOSS
@@ -257,16 +255,13 @@ def check_asset_trading_allowed(
 
 def evaluate_kill_switch(daily_stats: Dict[str, Any]) -> Tuple[bool, str]:
     """
-    Проверяет дневные показатели на срабатывание аварийного Kill Switch.
-    В DEMO_MODE или при KILL_SWITCH_ENABLED=False торговля никогда не блокируется,
-    чтобы бот непрерывно собирал опыт и дообучался.
+    Проверяет дневные показатели. Включение ограничителя решает вызывающая сторона,
+    чтобы демо-режим мог блокировать сигналы, продолжая записывать анализ рынка.
     """
-    if not KILL_SWITCH_ENABLED or DEMO_MODE:
-        return False, ""
-
     consecutive_losses = daily_stats.get("consecutive_losses", 0)
     total_signals = daily_stats.get("total_signals", 0)
-    net_pnl = daily_stats.get("net_pnl", 0.0)
+    pnl_by_currency = daily_stats.get("actual_pnl_by_currency") or {}
+    net_pnl_usd = pnl_by_currency.get("USD")
 
     # 1. Серия стоп-лоссов подряд
     if consecutive_losses >= KILL_SWITCH_MAX_CONSECUTIVE_LOSSES:
@@ -277,8 +272,13 @@ def evaluate_kill_switch(daily_stats: Dict[str, Any]) -> Tuple[bool, str]:
         return True, f"Достигнут дневной лимит качественных сигналов ({total_signals}/{KILL_SWITCH_MAX_DAILY_SIGNALS}). Торговля завершена до завтра."
 
     # 3. Превышение максимального дневного убытка
-    if net_pnl <= -abs(KILL_SWITCH_MAX_DAILY_LOSS):
-        return True, f"Дневной убыток ({net_pnl:.1f} п.) превысил допустимый порог ({KILL_SWITCH_MAX_DAILY_LOSS} п.)."
+    # Не смешиваем ценовые пункты разных инструментов с денежным лимитом.
+    # Суммируется только записанный фактический результат в USD.
+    if net_pnl_usd is not None and net_pnl_usd <= -abs(KILL_SWITCH_MAX_DAILY_LOSS):
+        return True, (
+            f"Фактический дневной P/L {net_pnl_usd:.2f} USD достиг лимита "
+            f"−{abs(KILL_SWITCH_MAX_DAILY_LOSS):.2f} USD."
+        )
 
     return False, ""
 
@@ -406,7 +406,7 @@ def check_pyramiding_allowed(
     # 1. Жесткий порог уверенности ML модели (по умолчанию >= 90%)
     if probability < min_averaging_prob:
         return False, (
-            f"⏳ Усреднение отклонено: уверенность ML {probability:.1%} ниже строгого порога {min_averaging_prob:.0%}. "
+            f"⏳ Усреднение отклонено: оценка направления ML {probability:.1%} ниже строгого порога {min_averaging_prob:.0%}. "
             f"Вход в просадку разрешен только при сверхуверенности."
         )
 
@@ -441,7 +441,7 @@ def check_pyramiding_allowed(
     # Все фильтры пройдены: санкционируем ровно 1 добор на откате с высокой вероятностью
     return True, (
         f"⚡ Добор на откате (Averaging #{averaging_count+1}/{max_averaging_positions}): "
-        f"уверенность ML {probability:.1%} >= {min_averaging_prob:.0%}, "
+        f"оценка направления ML {probability:.1%} >= {min_averaging_prob:.0%}, "
         f"прошлая позиция #{last_sig['id']} в откате (-{pullback_pts:.2f} п.)"
     )
 

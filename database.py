@@ -1483,8 +1483,11 @@ def get_today_signal_stats(target_date: Optional[str] = None) -> Dict[str, Any]:
     winrate = round((wins / finished * 100), 1) if finished > 0 else 0.0
     net_pnl = sum((r["pnl"] or 0.0) for r in rows if r["status"] in ("TP_HIT", "SL_HIT"))
 
-    # Расчет текущей серии убытков подряд (consecutive losses)
-    finished_rows = [r for r in rows if r["status"] in ("TP_HIT", "SL_HIT")]
+    # Серию считаем по фактическому времени закрытия, а не по времени создания сигналов.
+    finished_rows = sorted(
+        (r for r in rows if r["status"] in ("TP_HIT", "SL_HIT")),
+        key=lambda r: str(r.get("closed_at") or r.get("created_at") or ""),
+    )
     consecutive_losses = 0
     for r in reversed(finished_rows):
         if r["status"] == "SL_HIT":
@@ -1530,9 +1533,9 @@ def get_today_symbol_signal_count(symbol: str) -> int:
 def is_kill_switch_active() -> Tuple[bool, str]:
     """
     Проверяет, активен ли аварийный Kill Switch на сегодня.
-    Автоматически сбрасывается при наступлении новых суток UTC.
+    Автоматически сбрасывается при наступлении новых суток по Кишинёву.
     """
-    today_str = datetime.utcnow().strftime("%Y-%m-%d")
+    today_str = datetime.now(ZoneInfo("Europe/Chisinau")).date().isoformat()
     with get_db() as cursor:
         cursor.execute("SELECT value FROM bot_settings WHERE key = 'kill_switch_active'")
         active_row = cursor.fetchone()
@@ -1555,7 +1558,7 @@ def is_kill_switch_active() -> Tuple[bool, str]:
 
 def is_kill_switch_manually_overridden() -> bool:
     """Проверяет, был ли Kill Switch принудительно отключен пользователем сегодня."""
-    today_str = datetime.utcnow().strftime("%Y-%m-%d")
+    today_str = datetime.now(ZoneInfo("Europe/Chisinau")).date().isoformat()
     with get_db() as cursor:
         cursor.execute("SELECT value FROM bot_settings WHERE key = 'kill_switch_manual_override'")
         override_row = cursor.fetchone()
@@ -1574,7 +1577,7 @@ def trigger_kill_switch(reason: str, force: bool = False):
         log_operational_event("kill_switch_activation_suppressed", "bot", {"reason": str(reason), "forced": False})
         return
 
-    today_str = datetime.utcnow().strftime("%Y-%m-%d")
+    today_str = datetime.now(ZoneInfo("Europe/Chisinau")).date().isoformat()
     with get_db() as cursor:
         for k, v in [
             ("kill_switch_active", "true"),
@@ -1592,13 +1595,14 @@ def trigger_kill_switch(reason: str, force: bool = False):
 
 
 def reset_kill_switch(source: str = "user"):
-    """Сбрасывает флаг аварийного Kill Switch и запоминает ручную разблокировку на текущий день."""
-    today_str = datetime.utcnow().strftime("%Y-%m-%d")
+    """Сбрасывает Kill Switch; только ручной сброс разрешает продолжение на сегодня."""
+    today_str = datetime.now(ZoneInfo("Europe/Chisinau")).date().isoformat()
+    manual_override = source == "user"
     with get_db() as cursor:
         for k, v in [
             ("kill_switch_active", "false"),
-            ("kill_switch_manual_override", "true"),
-            ("kill_switch_override_date", today_str)
+            ("kill_switch_manual_override", "true" if manual_override else "false"),
+            ("kill_switch_override_date", today_str if manual_override else "")
         ]:
             sql = _adapt_sql("""
                 INSERT INTO bot_settings (key, value) VALUES (?, ?)
@@ -1606,4 +1610,4 @@ def reset_kill_switch(source: str = "user"):
             """)
             cursor.execute(sql, (k, v))
         _record_operational_event(cursor, "kill_switch_reset", source, {})
-    logger.info("🔓 Kill Switch сброшен. Ручная разблокировка зафиксирована на сегодня.")
+    logger.info("🔓 Kill Switch сброшен (%s).", "ручная разблокировка до конца дня" if manual_override else "автоматический сброс")

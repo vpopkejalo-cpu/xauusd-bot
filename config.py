@@ -66,7 +66,7 @@ TIMEFRAME = os.getenv("TIMEFRAME", "5min").strip()  # 5min для динамич
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "300"))  # каждые 5 минут
 
 # Настройки Machine Learning
-# Защитный порог 65% — отсекает шум и генерирует сигналы только при реальном перевесе вероятности
+# Порог оценки направления BUY/SELL; это не вероятность прибыльной сделки.
 MIN_PROBABILITY = float(os.getenv("MIN_PROBABILITY", "0.65"))
 TRAINING_CANDLES_COUNT = int(os.getenv("TRAINING_CANDLES_COUNT", "800"))  # Объем выборки на актив для обучения
 RETRAIN_INTERVAL_HOURS = int(os.getenv("RETRAIN_INTERVAL_HOURS", "168"))  # Плановое обновление раз в неделю
@@ -118,12 +118,13 @@ MAX_AVERAGING_POSITIONS = int(os.getenv("MAX_AVERAGING_POSITIONS", "1"))
 # Режим работы бота: DEMO_MODE = True гарантирует непрерывную работу, анализ свечей и сбор опыта
 DEMO_MODE = os.getenv("DEMO_MODE", "true").lower() in ("true", "1", "yes")
 
-# Защитный риск-менеджмент:
-# На демо-счете KILL_SWITCH_ENABLED отключен по умолчанию, чтобы не прерывать сбор опыта и дообучение моделей
+# Защитный риск-менеджмент. Ограничитель демо блокирует новые сигналы,
+# сохраняя непрерывный сбор свечей и диагностик.
+DEMO_SIGNAL_GUARD_ENABLED = os.getenv("DEMO_SIGNAL_GUARD_ENABLED", "true").lower() in ("true", "1", "yes")
 KILL_SWITCH_ENABLED = os.getenv("KILL_SWITCH_ENABLED", "false").lower() in ("true", "1", "yes")
 KILL_SWITCH_MAX_CONSECUTIVE_LOSSES = int(os.getenv("KILL_SWITCH_MAX_CONSECUTIVE_LOSSES", "5"))
 KILL_SWITCH_MAX_DAILY_SIGNALS = int(os.getenv("KILL_SWITCH_MAX_DAILY_SIGNALS", "30"))
-KILL_SWITCH_MAX_DAILY_LOSS = float(os.getenv("KILL_SWITCH_MAX_DAILY_LOSS", "50.0"))
+KILL_SWITCH_MAX_DAILY_LOSS = float(os.getenv("KILL_SWITCH_MAX_DAILY_LOSS", "50.0"))  # фактический P/L в USD
 
 
 

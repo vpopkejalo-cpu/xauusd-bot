@@ -647,7 +647,7 @@ class TradingMLModel:
                 return {
                     "action": "BUY",
                     "probability": buy_prob,
-                    "reason": f"Вероятность роста {buy_prob:.1%} >= порога {effective_min_prob:.1%}{reliability_note}",
+                    "reason": f"Оценка направления BUY {buy_prob:.1%} >= порога {effective_min_prob:.1%}{reliability_note}",
                     "diagnostics": feature_diagnostics,
                     "model_reliable": model_reliable
                 }
@@ -657,7 +657,7 @@ class TradingMLModel:
                 return {
                     "action": "SELL",
                     "probability": sell_prob,
-                    "reason": f"Вероятность падения {sell_prob:.1%} >= порога {effective_min_prob:.1%}{reliability_note}",
+                    "reason": f"Оценка направления SELL {sell_prob:.1%} >= порога {effective_min_prob:.1%}{reliability_note}",
                     "diagnostics": feature_diagnostics,
                     "model_reliable": model_reliable
                 }
@@ -667,7 +667,7 @@ class TradingMLModel:
                 return {
                     "action": "HOLD",
                     "probability": max_prob,
-                    "reason": f"Уверенность {max_prob:.1%} ниже порога {effective_min_prob:.1%} — нет устойчивого преимущества",
+                    "reason": f"Оценка направления {max_prob:.1%} ниже порога {effective_min_prob:.1%} — сигнал не сформирован",
                     "diagnostics": feature_diagnostics,
                     "model_reliable": model_reliable
                 }
