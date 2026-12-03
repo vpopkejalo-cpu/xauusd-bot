@@ -34,10 +34,14 @@ FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "").strip()
 # NewsAPI: https://newsapi.org — бесплатный план 100 запросов/день
 NEWS_API_KEY = os.getenv("NEWS_API_KEY", "").strip()
 
-# Параметры торговых инструментов (Мульти-активы: 6 ключевых инструментов)
-DEFAULT_SYMBOLS = ["XAU/USD", "XAG/USD", "GBP/USD", "TECH100", "BRENT", "NATGAS"]
+# Режим валютных пар имеет приоритет над устаревшими SYMBOL/SYMBOLS в окружении Render.
+FOREX_ONLY = os.getenv("FOREX_ONLY", "true").lower() in ("true", "1", "yes")
+FOREX_SYMBOLS = ["GBP/USD", "EUR/USD", "AUD/USD", "USD/JPY"]
+DEFAULT_SYMBOLS = FOREX_SYMBOLS if FOREX_ONLY else ["XAU/USD", "XAG/USD", "GBP/USD", "TECH100", "BRENT", "NATGAS"]
 raw_symbols = os.getenv("SYMBOLS", "").strip()
-if raw_symbols:
+if FOREX_ONLY:
+    SYMBOLS = FOREX_SYMBOLS
+elif raw_symbols:
     SYMBOLS = [s.strip() for s in raw_symbols.split(",") if s.strip()]
 else:
     # Совместимость с одиночным SYMBOL, если задан в .env
@@ -52,6 +56,9 @@ SYMBOL_NAMES = {
     "XAG/USD": "Silver (Trading 212: Silver)",
     "SLV": "Silver (Trading 212: Silver)",
     "GBP/USD": "GBP/USD (Trading 212: GBP/USD)",
+    "EUR/USD": "EUR/USD",
+    "AUD/USD": "AUD/USD",
+    "USD/JPY": "USD/JPY",
     "TECH100": "USA Tech 100 (Trading 212: USA Tech 100)",
     "QQQ": "USA Tech 100 (Trading 212: USA Tech 100)",
     "BRENT": "Brent Crude (Trading 212: Brent Oil)",
@@ -62,6 +69,7 @@ SYMBOL_NAMES = {
 }
 
 SYMBOL = SYMBOLS[0]  # основной символ по умолчанию
+MODEL_DOMAIN = "forex_majors_v1" if FOREX_ONLY else "multi_asset_v1"
 TIMEFRAME = os.getenv("TIMEFRAME", "5min").strip()  # 5min для динамичного анализа
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "300"))  # каждые 5 минут
 
@@ -69,7 +77,7 @@ POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "300"))  # каж
 # Порог оценки направления BUY/SELL; это не вероятность прибыльной сделки.
 MIN_PROBABILITY = float(os.getenv("MIN_PROBABILITY", "0.65"))
 TRAINING_CANDLES_COUNT = int(os.getenv("TRAINING_CANDLES_COUNT", "800"))  # Объем выборки на актив для обучения
-RETRAIN_INTERVAL_HOURS = int(os.getenv("RETRAIN_INTERVAL_HOURS", "168"))  # Плановое обновление раз в неделю
+RETRAIN_INTERVAL_HOURS = int(os.getenv("RETRAIN_INTERVAL_HOURS", "24"))  # Ежедневный кандидат; активация требует проверки
 
 # Настройки управления рисками (ATR) - Защита от рыночного шума
 ATR_PERIOD = int(os.getenv("ATR_PERIOD", "14"))

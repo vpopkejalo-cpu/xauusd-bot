@@ -75,7 +75,10 @@ class DataFetcher:
             "NATURAL GAS": "NG=F",
             "NG=F": "NG=F",
             "XAU/USD": "GC=F",
-            "GBP/USD": "GBPUSD=X"
+            "GBP/USD": "GBPUSD=X",
+            "EUR/USD": "EURUSD=X",
+            "AUD/USD": "AUDUSD=X",
+            "USD/JPY": "JPY=X",
         }
         target = yf_map.get(symbol.upper(), symbol)
         
@@ -139,8 +142,24 @@ class DataFetcher:
             df.sort_values("datetime", inplace=True)
             df.set_index("datetime", inplace=True)
 
+            # Reject stale intraday FX data while the global FX market is open.
+            now_utc = pd.Timestamp.now(tz="UTC").tz_localize(None)
+            latest = df.index[-1]
+            if latest.tzinfo is not None:
+                latest = latest.tz_convert("UTC").tz_localize(None)
+            fx_market_open = (
+                now_utc.weekday() not in (5, 6)
+                and (now_utc.weekday() != 4 or now_utc.hour < 21)
+            ) or (now_utc.weekday() == 6 and now_utc.hour >= 22)
+            if fx_market_open:
+                if (now_utc - latest).total_seconds() > 30 * 60:
+                    logger.warning("Yahoo Finance вернул устаревшие внутридневные данные для %s", symbol)
+                    return pd.DataFrame()
+
             if len(df) > outputsize:
                 df = df.iloc[-outputsize:]
+
+            df.attrs["market_data_source"] = "yahoo_finance"
 
             logger.info(f"Успешно получено {len(df)} свечей для {symbol} ({target}) через Yahoo Finance. Последняя: {df.index[-1]} | Close: {df['close'].iloc[-1]}")
             return df
@@ -152,14 +171,14 @@ class DataFetcher:
     def fetch_time_series(self, symbol: Optional[str] = None, outputsize: int = 120) -> pd.DataFrame:
         """
         Запрашивает исторические свечи через Twelve Data API или Yahoo Finance.
-        Для индексов и сырья (USA Tech 100, Серебро, Brent) сразу использует Yahoo Finance,
-        так как они не поддерживаются на бесплатном тарифе Twelve Data или имеют ограничение по часам.
-        Для валют (XAU/USD, GBP/USD) использует Twelve Data с автоматическим переходом на Yahoo Finance при ошибках.
+        Для FX сначала использует Yahoo Finance и проверяет свежесть свечей; Twelve Data остаётся резервом.
+        Для части индексов и сырья Yahoo Finance также является предпочтительным источником.
         """
         raw_symbol = symbol if symbol else self.symbol
 
-        # Символы, требующие прямого обращения к 24-часовым фьючерсам/CFD
+        # Инструменты, для которых Yahoo предпочтительнее по квоте или доступности.
         yahoo_preferred_symbols = (
+            "GBP/USD", "GBPUSD", "EUR/USD", "EURUSD", "AUD/USD", "AUDUSD", "USD/JPY", "USDJPY",
             "TECH100", "USA TECH 100", "US100", "QQQ",
             "XAG/USD", "XAGUSD", "SILVER",
             "BRENT", "XBR/USD", "BNO", "UKOIL",
@@ -170,7 +189,7 @@ class DataFetcher:
             df = self._fetch_from_yahoo(raw_symbol, outputsize)
             if not df.empty:
                 return df
-            logger.warning(f"Yahoo Finance не вернул данные для {raw_symbol}, пробуем Twelve Data...")
+            logger.warning(f"Yahoo Finance недоступен или вернул устаревшие данные для {raw_symbol}, пробуем Twelve Data...")
 
         # Основной запрос к Twelve Data для валют и металлов (с защитой лимитов)
         self._respect_rate_limits()
@@ -234,6 +253,8 @@ class DataFetcher:
                 df["volume"] = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0)
             else:
                 df["volume"] = 0.0
+
+            df.attrs["market_data_source"] = "twelve_data"
 
             logger.info(f"Успешно получено {len(df)} свечей для {raw_symbol} ({self.interval}). Последняя: {df.index[-1]}")
             return df

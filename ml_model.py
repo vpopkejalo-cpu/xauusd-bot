@@ -28,9 +28,10 @@ from sklearn.pipeline import Pipeline
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, brier_score_loss
 
-from config import MODEL_PATH, MODELS_DIR, MIN_PROBABILITY
+from config import MODEL_PATH, MODELS_DIR, MIN_PROBABILITY, MODEL_DOMAIN, TIMEFRAME
 from risk_manager import get_asset_profile
-from database import log_training_run, save_model_snapshot, get_latest_model_snapshots, log_operational_event
+from database import (log_training_run, save_model_snapshot, get_latest_model_snapshots,
+                      log_operational_event, get_closed_trade_feedback)
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,8 @@ class TradingMLModel:
         self.model_snapshot_ids: Dict[str, int] = {}
         self.model_snapshot_hashes: Dict[str, str] = {}
         self.model_trained_at: Dict[str, Optional[str]] = {}
+        self.model_metadata: Dict[str, Dict[str, Any]] = {}
+        self.last_training_activated: Dict[str, bool] = {}
 
         # Общие атрибуты для обратной совместимости
         self.pipeline: Optional[Pipeline] = None
@@ -103,6 +106,7 @@ class TradingMLModel:
                     self.accuracies[symbol] = float(data.get("accuracy", 0.0))
                     self.samples_counts[symbol] = int(data.get("samples_count", 0))
                     self.model_trained_at[symbol] = data.get("trained_at")
+                    self.model_metadata[symbol] = dict(data.get("metadata") or {})
                     logger.info("Загружена локальная модель %s: CV %.1f%%, образцов %s", symbol,
                                 self.accuracies[symbol] * 100, self.samples_counts[symbol])
                 except Exception as exc:
@@ -117,6 +121,7 @@ class TradingMLModel:
                     self.accuracies[symbol] = float(data.get("accuracy", 0.0))
                     self.samples_counts[symbol] = int(data.get("samples_count", 0))
                     self.model_trained_at[symbol] = data.get("trained_at")
+                    self.model_metadata[symbol] = dict(data.get("metadata") or {})
             except Exception as exc:
                 logger.warning("Не удалось загрузить legacy ML модель: %s", exc)
 
@@ -142,6 +147,7 @@ class TradingMLModel:
                 self.model_snapshot_ids[symbol] = int(snapshot["id"])
                 self.model_snapshot_hashes[symbol] = expected
                 self.model_trained_at[symbol] = snapshot.get("trained_at")
+                self.model_metadata[symbol] = dict(snapshot.get("metadata") or {})
                 restored_from_db.append({"symbol": symbol, "snapshot_id": int(snapshot["id"]),
                                          "sha256": expected, "samples": self.samples_counts[symbol],
                                          "cv_accuracy": self.accuracies[symbol]})
@@ -237,6 +243,7 @@ class TradingMLModel:
         self.model_snapshot_ids[symbol] = snapshot_id
         self.model_snapshot_hashes[symbol] = artifact_hash
         self.model_trained_at[symbol] = trained_at
+        self.model_metadata[symbol] = metadata
         if symbol == "XAU/USD" or not self.is_trained:
             self.pipeline, self.is_trained = pipeline, True
             self.last_accuracy, self.samples_count = float(accuracy), int(samples_count)
@@ -373,6 +380,7 @@ class TradingMLModel:
         Обучает модель для конкретного актива с использованием временной кросс-валидации.
         """
         training_started_at = datetime.now(timezone.utc).isoformat()
+        self.last_training_activated[symbol] = False
         try:
             log_operational_event("training_started", "ml_model", {"symbol": symbol, "input_rows": int(len(df)) if df is not None else 0,
                                                                       "started_at": training_started_at})
@@ -464,15 +472,80 @@ class TradingMLModel:
                 )
                 return False
 
-            # Обучаем финальную модель актива на всем массиве
-            pipeline.fit(X, y)
+            # Realized outcomes are added to the fitting set using features saved at signal time.
+            # Profitable trades reinforce the taken direction; losing trades teach its opposite.
+            feedback_rows = []
+            for trade in get_closed_trade_feedback(symbol=symbol):
+                diagnostics = trade.get("diagnostic_data") or {}
+                feature_values = dict(diagnostics.get("training_features") or {})
+                # Older diagnostics already kept indicators and EMA values; reconstruct
+                # the two normalized EMA distances so recent historical trades can teach too.
+                indicators = diagnostics.get("indicators") or {}
+                prices = diagnostics.get("prices") or {}
+                close = prices.get("close")
+                if close:
+                    for period in (21, 50, 200):
+                        key = f"dist_ema_{period}"
+                        ema_key = f"ema_{period}"
+                        if key not in feature_values and indicators.get(ema_key) is not None:
+                            feature_values[key] = (float(close) - float(indicators[ema_key])) / float(close) * 100.0
+                for key in FEATURE_COLUMNS:
+                    if key not in feature_values and key in indicators:
+                        feature_values[key] = indicators[key]
+                if not all(name in feature_values and feature_values[name] is not None for name in FEATURE_COLUMNS):
+                    continue
+                try:
+                    vector = [float(feature_values[name]) for name in FEATURE_COLUMNS]
+                    if not np.isfinite(vector).all():
+                        continue
+                    reported = trade.get("reported_pnl")
+                    if reported is not None:
+                        outcome_sign = float(reported)
+                    elif trade.get("status") == "TP_HIT":
+                        outcome_sign = 1.0
+                    elif trade.get("status") == "SL_HIT":
+                        outcome_sign = -1.0
+                    else:
+                        continue  # Manual close without recorded broker P/L is ambiguous.
+                    if outcome_sign == 0:
+                        continue
+                    direction = str(trade.get("direction", "")).upper()
+                    won = outcome_sign > 0
+                    label = CLASS_BUY if ((direction == "BUY") == won) else CLASS_SELL
+                    feedback_rows.append((vector, label, int(trade["id"])))
+                except (TypeError, ValueError, KeyError):
+                    continue
+
+            X_fit, y_fit = X.copy(), y.copy()
+            sample_weights = np.ones(len(X_fit), dtype=float)
+            feedback_ids = []
+            if feedback_rows:
+                feedback_X = pd.DataFrame([row[0] for row in feedback_rows], columns=FEATURE_COLUMNS)
+                feedback_y = pd.Series([row[1] for row in feedback_rows], dtype=int)
+                X_fit = pd.concat([X_fit.reset_index(drop=True), feedback_X], ignore_index=True)
+                y_fit = pd.concat([y_fit.reset_index(drop=True), feedback_y], ignore_index=True)
+                # One realized trade has the weight of three candle labels, without overwhelming history.
+                sample_weights = np.concatenate([sample_weights, np.full(len(feedback_rows), 3.0)])
+                feedback_ids = [row[2] for row in feedback_rows]
+
+            pipeline.fit(X_fit, y_fit, classifier__sample_weight=sample_weights)
 
             training_metadata = {
+                "model_domain": MODEL_DOMAIN,
+                "timeframe": TIMEFRAME,
+                "market_data_source": getattr(df, "attrs", {}).get("market_data_source", "historical_or_mixed"),
                 "algorithm": "StandardScaler + LogisticRegression",
                 "feature_columns": list(FEATURE_COLUMNS),
                 "training_start": str(X.index.min()) if len(X.index) else None,
                 "training_end": str(X.index.max()) if len(X.index) else None,
                 "training_rows": int(len(X)),
+                "realized_trade_feedback": {
+                    "included_count": len(feedback_rows), "signal_ids": feedback_ids,
+                    "sample_weight": 3.0,
+                    "label_source": "reported P/L sign; otherwise TP_HIT/SL_HIT; manual close without reported P/L excluded",
+                    "features_source": "signal-time diagnostic snapshot",
+                },
+                "final_fit_rows_including_trade_feedback": int(len(X_fit)),
                 "class_counts": {str(int(k)): int(v) for k, v in y.value_counts().items()},
                 "class_names": {"0": "SELL", "1": "BUY"},
                 "cross_validation": {
@@ -493,17 +566,35 @@ class TradingMLModel:
                 },
             }
 
+            # Weekly scheduled candidates may replace live weights only after at least
+            # three realized trades informed the fit and candle-only CV did not regress.
+            current_cv = self.accuracies.get(symbol)
+            feedback_activation = (
+                not activate and len(feedback_rows) >= 3 and current_cv is not None
+                and mean_acc >= float(current_cv)
+            )
+            should_activate = bool(activate or feedback_activation)
+            self.last_training_activated[symbol] = should_activate
+            training_metadata["activation_policy"] = {
+                "requested_activate": bool(activate),
+                "promoted_with_closed_trade_feedback": bool(feedback_activation),
+                "minimum_realized_trades": 3,
+                "cv_accuracy_previous_active": current_cv,
+                "cv_accuracy_candidate": mean_acc,
+                "note": "CV remains candle-only; realized trades shape final fitted weights and promotion requires non-regressing CV.",
+            }
+
             # Commit the reproducible model snapshot before reporting training success.
             trained_at = datetime.now(timezone.utc).isoformat()
             snapshot_id = self.save_symbol_model(
                 symbol, pipeline, mean_acc, len(X), training_metadata=training_metadata,
-                trained_at=trained_at, activate=activate,
+                trained_at=trained_at, activate=should_activate,
             )
             try:
                 log_training_run(
                     samples_count=len(X), accuracy=mean_acc,
                     notes=f"Индивидуальная модель {symbol}; snapshot_id={snapshot_id}; "
-                          f"status={'active' if activate else 'candidate'}; "
+                          f"status={'active' if should_activate else 'candidate'}; "
                           f"purged CV folds={len(fold_metrics)}",
                 )
             except Exception as log_error:
@@ -513,7 +604,9 @@ class TradingMLModel:
                                  symbol, snapshot_id, log_error)
             log_operational_event("training_succeeded", "ml_model", {
                 "symbol": symbol, "snapshot_id": snapshot_id, "samples": int(len(X)),
-                "snapshot_status": "active" if activate else "candidate",
+                "snapshot_status": "active" if should_activate else "candidate",
+                "realized_trade_feedback_count": len(feedback_rows),
+                "promoted_with_feedback": bool(feedback_activation),
                 "cv_accuracy": mean_acc, "cv_balanced_accuracy": mean_balanced_acc,
                 "cv_brier_score_buy_probability": mean_brier,
                 "fold_accuracies": [float(value) for value in accuracies],
@@ -558,7 +651,7 @@ class TradingMLModel:
         profile = get_asset_profile(symbol)
         min_prob = profile.get("min_probability", self.default_min_prob)
 
-        pipeline = self.models.get(symbol, self.pipeline)
+        pipeline = self.models.get(symbol)
         if pipeline is None:
             return {
                 "action": "HOLD",

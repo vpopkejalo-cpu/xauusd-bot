@@ -849,6 +849,11 @@ W.onEvent('chatDataChanged',()=>{try{s=JSON.parse(W.chatData||'{}');render()}cat
 
         adx_block = f"📊 <b>Сила тренда (ADX 14):</b> <code>{adx:.1f}</code>\n" if adx is not None else ""
         category_badge = f" ({asset_category})" if asset_category else ""
+        forex_lot = asset_category == "Forex Major"
+        lot_caption = ("Ориентировочный FX-объём при $10 риска (стандартный лот):" if forex_lot
+                       else "Рекомендуемый объем лота (для риска $10):")
+        lot_note = ("Оценка предполагает стандартный FX-контракт; сверьте размер CFD и стоимость пункта у брокера."
+                    if forex_lot else "На Trading 212 контролируйте размер позиции!")
         scaling_block = f"🧬 <b>Тактика:</b> {scaling_info}\n" if (scaling_info and ("Добор" in scaling_info or "Pyramiding" in scaling_info)) else ""
 
         message = (
@@ -869,8 +874,8 @@ W.onEvent('chatDataChanged',()=>{try{s=JSON.parse(W.chatData||'{}');render()}cat
             f"{news_block}"
             f"🌊 <b>Волатильность (ATR 14):</b> <code>${atr}</code>\n"
             f"🌍 <b>Сессия:</b> {session_name}\n\n"
-            f"💼 <b>Рекомендуемый объем лота (для риска $10):</b> <b>{recommended_lot}</b>\n"
-            f"💡 <i>На Trading 212 контролируйте размер позиции!</i>\n\n"
+            f"💼 <b>{lot_caption}</b> <b>{recommended_lot}</b>\n"
+            f"💡 <i>{lot_note}</i>\n\n"
             f"👇 <b>Вы вошли в эту сделку? Нажмите кнопку:</b>"
         )
 
@@ -954,19 +959,21 @@ W.onEvent('chatDataChanged',()=>{try{s=JSON.parse(W.chatData||'{}');render()}cat
         )
         return bool(self.send_raw_message(message))
 
-    def send_retrain_notification(self, samples_count: int, accuracy: float, activated: bool = True):
+    def send_retrain_notification(self, samples_count: int, accuracy: float, activated: bool = True,
+                                  activated_symbols: int = 0):
         """Report whether new weights were activated or saved only as candidates."""
         if activated:
             message = (
                 "🧠 <b>ОБУЧЕНИЕ МОДЕЛИ ЗАВЕРШЕНО</b>\n\n"
-                f"📊 <b>Обработано свечей:</b> {samples_count}\n"
+                f"📊 <b>Сформировано моделей:</b> {samples_count}\n"
+                f"✅ <b>Активировано после проверки:</b> {activated_symbols}\n"
                 f"🎯 <b>CV точность направления:</b> {accuracy:.1%}\n"
                 "💾 Новые веса активированы. Это оценка направления BUY/SELL, не винрейт сделок."
             )
         else:
             message = (
                 "🧪 <b>СОХРАНЕНЫ КАНДИДАТЫ МОДЕЛЕЙ</b>\n\n"
-                f"📦 <b>Инструментов:</b> {samples_count}\n"
+                f"📦 <b>Сформировано кандидатов:</b> {samples_count}\n"
                 "🔒 Действующие веса не изменены. Кандидаты доступны во вкладке «Модели» для сравнения.\n"
                 "ℹ️ CV оценивает направление BUY/SELL, а не прибыльность сделок."
             )

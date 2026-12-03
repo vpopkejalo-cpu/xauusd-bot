@@ -7,8 +7,8 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.10.12
-      - key: SYMBOL
-        value: XAU/USD
+      - key: FOREX_ONLY
+        value: "true"
       - key: TIMEFRAME
         value: 5min
       - key: MIN_PROBABILITY
@@ -18,7 +18,7 @@ services:
       - key: TRAINING_CANDLES_COUNT
         value: "800"
       - key: RETRAIN_INTERVAL_HOURS
-        value: "168"
+        value: "24"
       - key: SL_ATR_MULTIPLIER
         value: "1.8"
       - key: TP_ATR_MULTIPLIER

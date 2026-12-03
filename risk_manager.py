@@ -85,6 +85,27 @@ ASSET_PROFILES: Dict[str, Dict[str, Any]] = {
         "strict_ema200": True,
         "notes": "Торгуется строго во время работы Лондона. В Азии и поздним вечером — глухой боковик."
     },
+    "EUR/USD": {
+        "name": "EUR/USD", "category": "Forex Major", "active_hours_gmt": (7, 17),
+        "min_adx": 18.0, "min_probability": 0.62, "sl_atr_mult": 1.6, "tp_atr_mult": 2.2,
+        "min_sl_dist": 0.0015, "min_tp_dist": 0.0022, "pip_size": 0.0001,
+        "max_signals_per_day": 2, "cooldown_minutes": 60, "strict_ema200": True,
+        "notes": "Начальный профиль основной валютной пары; параметры не оптимизированы на будущих результатах."
+    },
+    "AUD/USD": {
+        "name": "AUD/USD", "category": "Forex Major", "active_hours_gmt": (22, 12),
+        "min_adx": 18.0, "min_probability": 0.62, "sl_atr_mult": 1.6, "tp_atr_mult": 2.2,
+        "min_sl_dist": 0.0015, "min_tp_dist": 0.0022, "pip_size": 0.0001,
+        "max_signals_per_day": 2, "cooldown_minutes": 60, "strict_ema200": True,
+        "notes": "Начальный профиль с азиатско-тихоокеанскими часами; параметры не оптимизированы."
+    },
+    "USD/JPY": {
+        "name": "USD/JPY", "category": "Forex Major", "active_hours_gmt": (0, 12),
+        "min_adx": 18.0, "min_probability": 0.62, "sl_atr_mult": 1.6, "tp_atr_mult": 2.2,
+        "min_sl_dist": 0.20, "min_tp_dist": 0.28, "pip_size": 0.01,
+        "max_signals_per_day": 2, "cooldown_minutes": 60, "strict_ema200": True,
+        "notes": "JPY котируется с шагом 0.01; оценка лота предполагает стандартный FX-контракт."
+    },
     "TECH100": {
         "name": "USA Tech 100 (Nasdaq)",
         "category": "Equity Index",
@@ -135,8 +156,8 @@ ASSET_PROFILES: Dict[str, Dict[str, Any]] = {
 
 def get_asset_profile(symbol: str) -> Dict[str, Any]:
     """
-    Возвращает профиль настроек для указанного актива с поддержкой алиасов (тикеров).
-    Если инструмент неизвестен, возвращает сбалансированный профиль по умолчанию.
+    Возвращает профиль настроек для указанного актива с поддержкой алиасов.
+    Неизвестный символ вызывает ошибку, чтобы случайно не применить настройки другого рынка.
     """
     sym = symbol.strip().upper()
 
@@ -147,6 +168,12 @@ def get_asset_profile(symbol: str) -> Dict[str, Any]:
         key = "XAG/USD"
     elif sym in ("GBP/USD", "GBPUSD", "CABLE"):
         key = "GBP/USD"
+    elif sym in ("EUR/USD", "EURUSD"):
+        key = "EUR/USD"
+    elif sym in ("AUD/USD", "AUDUSD"):
+        key = "AUD/USD"
+    elif sym in ("USD/JPY", "USDJPY", "USD/GPY"):
+        key = "USD/JPY"
     elif sym in ("TECH100", "QQQ", "NAS100", "US100", "NDX"):
         key = "TECH100"
     elif sym in ("BRENT", "XBR/USD", "BNO", "OIL", "CRUDE"):
@@ -154,9 +181,11 @@ def get_asset_profile(symbol: str) -> Dict[str, Any]:
     elif sym in ("NATGAS", "NG=F", "GAS", "UNG"):
         key = "NATGAS"
     else:
-        key = "XAU/USD"
+        key = sym
 
-    return ASSET_PROFILES.get(key, ASSET_PROFILES["XAU/USD"])
+    if key not in ASSET_PROFILES:
+        raise ValueError(f"Неизвестный торговый инструмент: {symbol}")
+    return ASSET_PROFILES[key]
 
 
 def is_market_open(check_time: Optional[datetime] = None) -> Tuple[bool, str]:
@@ -240,7 +269,8 @@ def check_asset_trading_allowed(
     # 2. Индивидуальные часы сессии
     start_h, end_h = profile["active_hours_gmt"]
     hour = check_time.hour
-    if hour < start_h or hour >= end_h:
+    in_session = start_h <= hour < end_h if start_h < end_h else (hour >= start_h or hour < end_h)
+    if not in_session:
         return False, f"[{symbol}] Вне торговой сессии актива ({start_h:02d}:00–{end_h:02d}:00 GMT). Защита от ночного шума."
 
     # 3. Фильтр флэта по ADX (если данные свечи переданы)
@@ -364,7 +394,8 @@ def check_pyramiding_allowed(
     # Проверяем статус последней открытой сделки того же направления
     last_sig = same_dir_sigs[-1]
     entry = float(last_sig["entry_price"])
-    min_profit_dist = max(0.2 * atr_val, 0.0001)
+    pip_size = float(get_asset_profile(symbol).get("pip_size", 0.0001))
+    min_profit_dist = max(0.2 * atr_val, pip_size)
 
     if action == "BUY":
         in_profit = (current_price >= entry + min_profit_dist)
@@ -484,8 +515,10 @@ def calculate_risk_levels(
     profile = get_asset_profile(symbol)
 
     # Точность знаков после запятой
-    sym_upper = symbol.upper()
-    if "GBP" in sym_upper or "EUR" in sym_upper:
+    sym_upper = symbol.upper().replace(" ", "")
+    if "/JPY" in sym_upper or "JPY" in sym_upper:
+        decimals = 3
+    elif any(pair in sym_upper for pair in ("GBP/USD", "EUR/USD", "AUD/USD", "GBPUSD", "EURUSD", "AUDUSD")):
         decimals = 5
     elif "XAG" in sym_upper or "SILVER" in sym_upper:
         decimals = 4
@@ -494,8 +527,9 @@ def calculate_risk_levels(
     else:
         decimals = 2
 
-    # Защитный минимальный ATR (не менее 0.15% от цены актива)
-    safe_atr = max(atr, entry_price * 0.0015)
+    # Для FX нижняя граница задана в пипсах; для legacy-активов сохранён ценовой порог.
+    pip_size = float(profile.get("pip_size", 0.0))
+    safe_atr = max(atr, pip_size * 2 if pip_size else entry_price * 0.0015)
 
     # Индивидуальные множители ATR из профиля актива
     sl_mult = profile["sl_atr_mult"]
@@ -528,6 +562,13 @@ def calculate_risk_levels(
         recommended_lot = max(0.01, round(10.0 / max(sl_distance * 100.0, 1.0), 2))
     elif "XAG" in sym_upper or "SILVER" in sym_upper:
         recommended_lot = max(0.01, round(10.0 / max(sl_distance * 50.0, 1.0), 2))
+    elif profile.get("category") == "Forex Major":
+        risk_budget = 10.0
+        if "/USD" in sym_upper:
+            raw_lot = risk_budget / max(sl_distance * 100000.0, 1e-9)
+        else:  # USD/JPY: pip risk is denominated in JPY, converted to USD at entry rate.
+            raw_lot = risk_budget * entry_price / max(sl_distance * 100000.0, 1e-9)
+        recommended_lot = max(0.01, round(raw_lot, 2))
     elif "GBP" in sym_upper:
         recommended_lot = max(0.01, round(10.0 / max(sl_distance * 100000.0, 1.0), 2))
     elif "TECH" in sym_upper or "NAS" in sym_upper or "100" in sym_upper:

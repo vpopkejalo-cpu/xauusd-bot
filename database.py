@@ -1097,6 +1097,34 @@ def get_recent_signals(limit: int = 500, status: Optional[str] = None,
         return [dict(row) for row in cursor.fetchall()]
 
 
+def get_closed_trade_feedback(symbol: Optional[str] = None, limit: int = 2000) -> List[Dict[str, Any]]:
+    """Return closed, actually entered trades with their signal-time feature snapshot."""
+    conditions = ["status IN ('TP_HIT', 'SL_HIT', 'MANUAL_CLOSE')", "entered_at IS NOT NULL"]
+    params: List[Any] = []
+    if symbol:
+        conditions.append("symbol = ?")
+        params.append(str(symbol))
+    params.append(max(1, min(int(limit), 10000)))
+    sql = _adapt_sql(
+        f"SELECT id, symbol, direction, status, reported_pnl, reported_pnl_currency, "
+        f"closed_at, diagnostic_data FROM signals WHERE {' AND '.join(conditions)} "
+        "ORDER BY closed_at ASC LIMIT ?"
+    )
+    with get_db() as cursor:
+        cursor.execute(sql, tuple(params))
+        rows = [dict(row) for row in cursor.fetchall()]
+    for row in rows:
+        raw = row.get("diagnostic_data")
+        if isinstance(raw, str):
+            try:
+                row["diagnostic_data"] = json.loads(raw)
+            except (TypeError, ValueError):
+                row["diagnostic_data"] = {}
+        elif not isinstance(raw, dict):
+            row["diagnostic_data"] = {}
+    return rows
+
+
 def update_signal_status(signal_id: int, status: str, exit_price: Optional[float], pnl: float,
                          source: str = "legacy", pnl_basis: str = "price_move_estimate") -> bool:
     """Фиксирует закрытие один раз, сохраняя источник и основу расчёта результата."""

@@ -35,6 +35,7 @@ from config import (
     SYMBOLS,
     SYMBOL_NAMES,
     TIMEFRAME,
+    MODEL_DOMAIN,
     POLL_INTERVAL_SECONDS,
     MIN_PROBABILITY,
     TRAINING_CANDLES_COUNT,
@@ -199,8 +200,7 @@ def main():
     except Exception as e:
         logger.error(f"Не удалось отправить приветственное сообщение в Telegram: {e}")
 
-    # 6. Загружаем историю для каждого актива. Существующий снимок модели,
-    # восстановленный из БД, не перезаписываем при каждом запуске/деплое.
+    # 6. Загружаем историю; обновляем модель при смене домена или таймфрейма.
     logger.info(f"Начальная загрузка истории (до {TRAINING_CANDLES_COUNT} свечей на актив)...")
     trained_assets = []
     for sym in SYMBOLS:
@@ -210,15 +210,19 @@ def main():
             if not candles_df.empty:
                 save_candles(candles_df, symbol=sym)
                 candles_with_ind = calculate_indicators(candles_df, atr_period=ATR_PERIOD)
-                # Новую модель обучаем только если для актива ещё нет сохранённой.
-                # Плановое обновление выполняется отдельно по RETRAIN_INTERVAL_HOURS.
-                if sym in ml_model.models:
+                existing_meta = ml_model.model_metadata.get(sym, {})
+                model_is_current = (
+                    existing_meta.get("model_domain") == MODEL_DOMAIN
+                    and existing_meta.get("timeframe") == TIMEFRAME
+                )
+                if sym in ml_model.models and model_is_current:
                     model_ref = ml_model.get_model_snapshot_reference(sym)
                     logger.info(
                         "[%s] Используется сохранённая модель snapshot=%s; стартовое переобучение пропущено",
                         sym, model_ref.get("snapshot_id"),
                     )
                 else:
+                    logger.info("[%s] Модель отсутствует или относится к другому рынку/таймфрейму; обучаем текущую конфигурацию", sym)
                     success = ml_model.train(candles_with_ind, symbol=sym)
                     if success:
                         trained_assets.append(sym)
@@ -228,7 +232,8 @@ def main():
 
     if trained_assets:
         try:
-            notifier.send_retrain_notification(len(trained_assets) * TRAINING_CANDLES_COUNT, ml_model.last_accuracy)
+            notifier.send_retrain_notification(len(trained_assets), ml_model.last_accuracy,
+                                               activated=True, activated_symbols=len(trained_assets))
         except Exception:
             pass
 
@@ -301,7 +306,7 @@ def main():
                     break
 
                 # Пропускаем закрытые на выходные рынки
-                if not market_open and sym in ("XAU/USD", "XAG/USD", "GBP/USD", "QQQ"):
+                if not market_open:
                     continue
 
                 try:
@@ -534,12 +539,14 @@ def main():
                                     action = "HOLD"
                                     outcome_label = f"❌ Перепродан RSI={rsi_val:.1f}"
 
-                        # 9. ПОДТВЕРЖДЕНИЕ НОВОСТНЫМ САНТИМЕНТОМ
-                        if action == "BUY" and news_info["score"] <= -0.5:
+                        # Generic headline sentiment is not the same as relative strength
+                        # of a forex pair's base currency versus its quote currency.
+                        pair_news_score_applies = profile.get("category") != "Forex Major"
+                        if pair_news_score_applies and action == "BUY" and news_info["score"] <= -0.5:
                             logger.info(f"[{sym}] BUY отклонен: сильный негативный новостной фон ({news_info['score']}).")
                             action = "HOLD"
                             outcome_label = "❌ Негативные новости"
-                        elif action == "SELL" and news_info["score"] >= 0.5:
+                        elif pair_news_score_applies and action == "SELL" and news_info["score"] >= 0.5:
                             logger.info(f"[{sym}] SELL отклонен: сильный позитивный новостной фон ({news_info['score']}).")
                             action = "HOLD"
                             outcome_label = "❌ Позитивные новости"
@@ -609,6 +616,13 @@ def main():
                                             "close": float(close_p),
                                             "volume": float(latest_candle.get("volume", 0.0))
                                         },
+                                        "market_data_source": df.attrs.get("market_data_source", "unknown"),
+                                        "training_features": {
+                                            key: _finite_number(latest_candle.get(key))
+                                            for key in ("rsi", "dist_ema_21", "dist_ema_50", "dist_ema_200", "ema_trend",
+                                                        "atr_pct", "adx", "plus_di", "minus_di", "macd", "macd_hist",
+                                                        "return_1", "return_3", "return_5")
+                                        },
                                         "indicators": {
                                             "rsi": float(latest_candle.get("rsi", 50.0)),
                                             "atr": float(atr_val),
@@ -646,6 +660,8 @@ def main():
                                             "article_count": int(news_info.get("article_count", 0)),
                                             "news_available": bool(news_info.get("news_available", False)),
                                             "articles": news_info.get("articles", []),
+                                            "directional_filter_applied": pair_news_score_applies,
+                                            "directional_filter_note": ("Generic sentiment is not applied to FX direction; base/quote currency impact is ambiguous." if not pair_news_score_applies else ""),
                                         },
                                         "risk": {
                                             "entry_price": float(levels["entry_price"]),
@@ -749,6 +765,8 @@ def main():
                 logger.info(f"Запуск индивидуального самообучения моделей ({trigger_reason})...")
 
                 candidate_count = 0
+                activated_count = 0
+                evaluated_accuracies = []
                 for s in SYMBOLS:
                     try:
                         c_df = fetcher.fetch_time_series(symbol=s, outputsize=TRAINING_CANDLES_COUNT)
@@ -757,13 +775,19 @@ def main():
                             fresh_with_ind = calculate_indicators(c_df, atr_period=ATR_PERIOD)
                             if ml_model.train(fresh_with_ind, symbol=s, activate=False):
                                 candidate_count += 1
+                                if ml_model.last_training_activated.get(s, False):
+                                    activated_count += 1
+                                    evaluated_accuracies.append(ml_model.accuracies.get(s, 0.0))
                         time.sleep(1)
                     except Exception as ex:
                         logger.warning(f"[{s}] Ошибка обновления модели: {ex}")
 
                 if candidate_count > 0:
                     try:
-                        notifier.send_retrain_notification(candidate_count, ml_model.last_accuracy, activated=False)
+                        notifier.send_retrain_notification(
+                            candidate_count, (sum(evaluated_accuracies) / len(evaluated_accuracies)) if evaluated_accuracies else ml_model.last_accuracy,
+                            activated=activated_count > 0, activated_symbols=activated_count,
+                        )
                     except Exception:
                         pass
                 # Also back off after a failed/insufficient-data attempt; otherwise
@@ -772,7 +796,8 @@ def main():
                 log_operational_event("retraining_batch_finished", "main", {
                     "trigger": trigger_reason, "requested_symbols": list(SYMBOLS),
                     "candidate_symbols": int(candidate_count),
-                    "active_models_changed": False,
+                    "active_models_changed": activated_count > 0,
+                    "activated_symbols": activated_count,
                 })
 
         except Exception as e:

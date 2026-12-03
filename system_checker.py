@@ -51,7 +51,8 @@ def _check_twelve_data() -> Dict[str, Any]:
     t0 = time.time()
     try:
         url = "https://api.twelvedata.com/time_series"
-        params = {"symbol": "XAU/USD", "interval": "1min", "outputsize": 1, "apikey": TWELVE_DATA_API_KEY}
+        probe_symbol = SYMBOLS[0]
+        params = {"symbol": probe_symbol, "interval": "1min", "outputsize": 1, "apikey": TWELVE_DATA_API_KEY}
         resp = requests.get(url, params=params, timeout=5)
         latency = int((time.time() - t0) * 1000)
         data = resp.json()
@@ -59,7 +60,7 @@ def _check_twelve_data() -> Dict[str, Any]:
             return {
                 "status": "OK",
                 "title": "Twelve Data API",
-                "message": f"Подключен ({latency} мс, котировки поступают штатно)",
+                "message": f"Подключен для {probe_symbol} ({latency} мс)",
                 "icon": "🟢"
             }
         elif resp.status_code == 429 or "rate limit" in str(data).lower():
@@ -89,7 +90,8 @@ def _check_twelve_data() -> Dict[str, Any]:
 def _check_yahoo_finance() -> Dict[str, Any]:
     t0 = time.time()
     try:
-        url = "https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=5m&range=1d"
+        yahoo_symbol = {"GBP/USD": "GBPUSD=X", "EUR/USD": "EURUSD=X", "AUD/USD": "AUDUSD=X", "USD/JPY": "JPY=X"}.get(SYMBOLS[0], "GBPUSD=X")
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}?interval=5m&range=1d"
         headers = {"User-Agent": "Mozilla/5.0"}
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=5) as resp:
@@ -101,7 +103,7 @@ def _check_yahoo_finance() -> Dict[str, Any]:
             return {
                 "status": "OK",
                 "title": "Yahoo Finance (Резерв 24/5)",
-                "message": f"Доступен ({latency} мс, цена XAU: ${last_p:.2f})",
+                "message": f"Доступен ({latency} мс, {SYMBOLS[0]}: {last_p})",
                 "icon": "🟢"
             }
         return {
@@ -201,7 +203,7 @@ def _check_newsapi() -> Dict[str, Any]:
 def _check_google_rss() -> Dict[str, Any]:
     t0 = time.time()
     try:
-        url = "https://news.google.com/rss/search?q=Gold+price+XAU&hl=en-US&gl=US&ceid=US:en"
+        url = "https://news.google.com/rss/search?q=forex+GBP+EUR+AUD+JPY+central+bank&hl=en-US&gl=US&ceid=US:en"
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=5) as resp:
             code = resp.getcode()
