@@ -539,17 +539,26 @@ def main():
                                     action = "HOLD"
                                     outcome_label = f"❌ Перепродан RSI={rsi_val:.1f}"
 
-                        # Generic headline sentiment is not the same as relative strength
-                        # of a forex pair's base currency versus its quote currency.
-                        pair_news_score_applies = profile.get("category") != "Forex Major"
-                        if pair_news_score_applies and action == "BUY" and news_info["score"] <= -0.5:
+                        # FX uses Groq's pair-relative classification; keyword sentiment is
+                        # retained only as diagnostic context and never drives FX direction.
+                        is_forex_pair = profile.get("category") == "Forex Major"
+                        ai_news_actionable = bool(
+                            NEWS_FILTER_ENABLED and is_forex_pair and news_info.get("directional_filter_applied")
+                        )
+                        if action == "BUY" and (
+                            (NEWS_FILTER_ENABLED and not is_forex_pair and news_info["score"] <= -0.5)
+                            or (ai_news_actionable and news_info.get("pair_bias") == "BEARISH")
+                        ):
                             logger.info(f"[{sym}] BUY отклонен: сильный негативный новостной фон ({news_info['score']}).")
                             action = "HOLD"
-                            outcome_label = "❌ Негативные новости"
-                        elif pair_news_score_applies and action == "SELL" and news_info["score"] >= 0.5:
+                            outcome_label = "❌ Новостной уклон против BUY"
+                        elif action == "SELL" and (
+                            (NEWS_FILTER_ENABLED and not is_forex_pair and news_info["score"] >= 0.5)
+                            or (ai_news_actionable and news_info.get("pair_bias") == "BULLISH")
+                        ):
                             logger.info(f"[{sym}] SELL отклонен: сильный позитивный новостной фон ({news_info['score']}).")
                             action = "HOLD"
-                            outcome_label = "❌ Позитивные новости"
+                            outcome_label = "❌ Новостной уклон против SELL"
 
                         # 10. ГЕНЕРАЦИЯ СИГНАЛА И ДВИЖОК ПИРАМИДИНГА / ДОБОРА НА ОТКАТЕ
                         if action in ("BUY", "SELL"):
@@ -660,8 +669,16 @@ def main():
                                             "article_count": int(news_info.get("article_count", 0)),
                                             "news_available": bool(news_info.get("news_available", False)),
                                             "articles": news_info.get("articles", []),
-                                            "directional_filter_applied": pair_news_score_applies,
-                                            "directional_filter_note": ("Generic sentiment is not applied to FX direction; base/quote currency impact is ambiguous." if not pair_news_score_applies else ""),
+                                            "directional_filter_applied": bool(ai_news_actionable if is_forex_pair else NEWS_FILTER_ENABLED),
+                                            "directional_filter_note": str(news_info.get("directional_filter_note", "")),
+                                            "ai_pair_bias": news_info.get("pair_bias"),
+                                            "ai_confidence": int(news_info.get("ai_confidence", 0)),
+                                            "ai_pair_relevance": int(news_info.get("ai_pair_relevance", 0)),
+                                            "ai_actionable": bool(news_info.get("ai_actionable", False)),
+                                            "ai_reason": str(news_info.get("ai_reason", "")),
+                                            "ai_model": news_info.get("ai_model"),
+                                            "ai_analyzed_at_utc": news_info.get("ai_analyzed_at_utc"),
+                                            "text_sentiment_score": float(news_info.get("text_sentiment_score", 0.0)),
                                         },
                                         "risk": {
                                             "entry_price": float(levels["entry_price"]),
@@ -710,6 +727,7 @@ def main():
                                         recommended_lot=levels.get("recommended_lot", 0.01),
                                         news_sentiment=news_info["label"],
                                         headline=news_info["top_headline"],
+                                        news_reason=news_info.get("ai_reason", ""),
                                         adx=adx_val,
                                         asset_category=profile.get("category", ""),
                                         scaling_info=pyramid_msg

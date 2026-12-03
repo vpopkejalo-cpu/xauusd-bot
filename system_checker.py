@@ -231,7 +231,7 @@ def _check_google_rss() -> Dict[str, Any]:
 
 
 def _check_ai_engine() -> Dict[str, Any]:
-    # 1. Проверяем Groq (Приоритетный бесплатный провайдер)
+    # 1. Проверяем Groq
     if GROQ_API_KEY:
         t0 = time.time()
         try:
@@ -240,10 +240,18 @@ def _check_ai_engine() -> Dict[str, Any]:
             resp = requests.get(url, headers=headers, timeout=5)
             latency = int((time.time() - t0) * 1000)
             if resp.status_code == 200:
+                available_models = {item.get("id") for item in resp.json().get("data", [])}
+                if GROQ_MODEL not in available_models:
+                    return {
+                        "status": "ERROR",
+                        "title": f"Groq AI ({GROQ_MODEL})",
+                        "message": "Ключ принят, но указанной модели нет в доступном списке",
+                        "icon": "🔴"
+                    }
                 return {
                     "status": "OK",
                     "title": f"Groq AI ({GROQ_MODEL})",
-                    "message": f"Авторизован ({latency} мс, бесплатный тариф без карт)",
+                    "message": f"Ключ принят, модель доступна ({latency} мс); генерация отдельно не проверялась",
                     "icon": "🟢"
                 }
             return {
@@ -321,7 +329,7 @@ def _check_ai_engine() -> Dict[str, Any]:
     return {
         "status": "INFO",
         "title": "AI-Ментор",
-        "message": "Ключ не задан (активен квантовый аудитор. Рекомендуем бесплатный Groq: console.groq.com)",
+        "message": "Ключ Groq не задан (доступны другие подключённые AI-провайдеры)",
         "icon": "⚪"
     }
 

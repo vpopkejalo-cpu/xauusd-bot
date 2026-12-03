@@ -153,8 +153,7 @@ _MENTOR_SYSTEM_PROMPT = (
 
 def _call_groq_api(signals_summary_text: str) -> Optional[str]:
     """
-    Отправляет сводку в Groq Cloud API (100% бесплатный тариф без кредитных карт).
-    Использует сверхбыстрые модели Llama 3.3 70B Versatile или DeepSeek R1.
+    Отправляет сводку в выбранную через конфигурацию модель Groq Cloud.
     """
     if not GROQ_API_KEY:
         return None
@@ -271,7 +270,7 @@ def generate_ai_session_analysis(days: int = 1, target_date: Optional[str] = Non
     """
     Основная точка входа:
     Генерирует анализ с помощью доступного бесплатного AI-провайдера:
-    1. Groq (Llama 3.3 70B / DeepSeek R1 — 100% бесплатно, без карт)
+    1. Groq Cloud (модель задаётся в конфигурации)
     2. OpenRouter (:free модели)
     3. Google Gemini 1.5 Flash
     4. Автономный количественный аудитор (резерв)
@@ -282,7 +281,7 @@ def generate_ai_session_analysis(days: int = 1, target_date: Optional[str] = Non
     if not AI_ANALYST_ENABLED:
         return rule_analysis
 
-    # 1. Приоритетный бесплатный провайдер: Groq
+    # 1. Приоритетный провайдер: Groq
     if GROQ_API_KEY:
         try:
             groq_review = _call_groq_api(rule_analysis)

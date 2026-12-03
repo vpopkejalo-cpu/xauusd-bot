@@ -15,6 +15,7 @@ import threading
 import math
 import re
 import json
+import html
 import requests
 import logging
 from typing import Optional, Dict, Any, List
@@ -821,6 +822,7 @@ W.onEvent('chatDataChanged',()=>{try{s=JSON.parse(W.chatData||'{}');render()}cat
         recommended_lot: float = 0.01,
         news_sentiment: str = "",
         headline: str = "",
+        news_reason: str = "",
         adx: Optional[float] = None,
         asset_category: str = "",
         scaling_info: str = ""
@@ -846,6 +848,8 @@ W.onEvent('chatDataChanged',()=>{try{s=JSON.parse(W.chatData||'{}');render()}cat
         if headline and headline != "Рыночный фон стабилен":
             clean_head = headline[:90] + ("..." if len(headline) > 90 else "")
             news_block += f"🗞 <b>Свежая новость:</b> <i>«{clean_head}»</i>\n"
+        if news_reason:
+            news_block += f"🧠 <i>Groq по предоставленным заголовкам (не независимая проверка): {html.escape(news_reason[:220])}</i>\n"
 
         adx_block = f"📊 <b>Сила тренда (ADX 14):</b> <code>{adx:.1f}</code>\n" if adx is not None else ""
         category_badge = f" ({asset_category})" if asset_category else ""

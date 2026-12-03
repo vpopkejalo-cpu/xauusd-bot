@@ -101,9 +101,13 @@ MODELS_DIR = BASE_DIR / "models"
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 # Настройки AI-Аналитика (AI Mentor):
-# 1. Groq (Рекомендуется: 100% бесплатно навсегда, без карт, модели Llama 3.3 70B / DeepSeek R1, https://console.groq.com)
+# Groq Cloud model used for trade reviews and pair-specific FX news analysis.
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip()
+if GROQ_MODEL in {"llama-3.3-70b-versatile", "llama-3.1-8b-instant"}:
+    # These model IDs were retired by Groq; keep old Render env settings operational.
+    GROQ_MODEL = "openai/gpt-oss-20b"
+GROQ_NEWS_ANALYSIS_ENABLED = os.getenv("GROQ_NEWS_ANALYSIS_ENABLED", "true").lower() in ("true", "1", "yes")
 
 # 2. OpenRouter (Бесплатные модели с суффиксом :free, https://openrouter.ai)
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
