@@ -8,6 +8,7 @@
 
 import os
 import json
+import math
 import re
 import sqlite3
 import pandas as pd
@@ -791,6 +792,11 @@ def get_winrate_stats(
     winrate = round((wins / finished * 100), 1) if finished > 0 else 0.0
     total_pnl = sum((r["pnl"] or 0.0) for r in rows if r["status"] in ("TP_HIT", "SL_HIT"))
     actual_pnl = _summarize_actual_pnl(rows)
+    entered_closed_missing_pnl = sum(
+        1 for row in rows
+        if row.get("entered_at") and row.get("status") in ("TP_HIT", "SL_HIT", "MANUAL_CLOSE")
+        and row.get("reported_pnl") is None
+    )
 
     return {
         "period_days": period_days,
@@ -1543,6 +1549,7 @@ def get_today_signal_stats(target_date: Optional[str] = None) -> Dict[str, Any]:
         "winrate": winrate,
         "net_pnl": round(net_pnl, 2),
         "consecutive_losses": consecutive_losses,
+        "entered_closed_missing_pnl": entered_closed_missing_pnl,
         "by_symbol": by_symbol,
         **actual_pnl,
     }
@@ -1556,6 +1563,41 @@ def get_today_symbol_signal_count(symbol: str) -> int:
         cursor.execute(sql, (str(symbol), today_start))
         row = cursor.fetchone()
         return int(row["cnt"]) if row else 0
+
+
+def get_today_closed_trade_risk_stats() -> Dict[str, Any]:
+    """Realized risk figures by actual close time, including overnight positions."""
+    start_utc, end_utc, _, _ = get_day_utc_bounds("today")
+    sql = _adapt_sql("""SELECT id, status, reported_pnl, reported_pnl_currency, entered_at, closed_at
+        FROM signals WHERE status IN ('TP_HIT', 'SL_HIT', 'MANUAL_CLOSE')
+        AND closed_at >= ? AND closed_at < ? ORDER BY closed_at ASC, id ASC""")
+    with get_db() as cursor:
+        cursor.execute(sql, (start_utc, end_utc))
+        rows = [dict(row) for row in cursor.fetchall()]
+    totals: Dict[str, float] = {}
+    currency_counts: Dict[str, int] = {}
+    entered_missing = 0
+    consecutive = 0
+    for row in rows:
+        if row.get("entered_at") and row.get("reported_pnl") is None:
+            entered_missing += 1
+        amount = row.get("reported_pnl")
+        if amount is not None:
+            currency = str(row.get("reported_pnl_currency") or "USD").upper()
+            totals[currency] = totals.get(currency, 0.0) + float(amount)
+            currency_counts[currency] = currency_counts.get(currency, 0) + 1
+        if row.get("entered_at") and row.get("status") == "SL_HIT":
+            consecutive += 1
+        elif row.get("entered_at"):
+            consecutive = 0
+    return {
+        "actual_pnl_by_currency": {key: round(value, 2) for key, value in totals.items()},
+        "actual_pnl_count_by_currency": currency_counts,
+        "entered_closed_missing_pnl": entered_missing,
+        "consecutive_losses": consecutive,
+        "closed_entered_count": sum(1 for row in rows if row.get("entered_at")),
+        "closed_entered_ids": [int(row["id"]) for row in rows if row.get("entered_at")],
+    }
 
 
 def is_kill_switch_active() -> Tuple[bool, str]:
@@ -1598,13 +1640,66 @@ def is_kill_switch_manually_overridden() -> bool:
     return False
 
 
+def set_daily_risk_setup(start_balance: float, max_loss_pct: float,
+                         opening_positions_pnl_usd: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+    """Persist today's owner-entered starting equity and daily loss limit."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    if not math.isfinite(float(start_balance)) or float(start_balance) <= 0:
+        raise ValueError("Баланс должен быть конечным числом больше нуля")
+    if not math.isfinite(float(max_loss_pct)) or not 0.1 <= float(max_loss_pct) <= 5:
+        raise ValueError("Допустимая просадка должна быть от 0,1% до 5%")
+    if get_daily_risk_setup() is not None:
+        raise ValueError("Дневной лимит уже зафиксирован и не может быть изменён до следующих суток")
+    today = datetime.now(ZoneInfo("Europe/Chisinau")).date().isoformat()
+    values = {
+        "daily_risk_date": today,
+        "daily_risk_start_balance": f"{float(start_balance):.10g}",
+        "daily_risk_max_loss_pct": f"{float(max_loss_pct):.10g}",
+        "daily_risk_opening_positions_pnl_usd": json.dumps(opening_positions_pnl_usd or {}, separators=(",", ":")),
+    }
+    with get_db() as cursor:
+        for key, value in values.items():
+            cursor.execute(_adapt_sql("""
+                INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+            """), (key, value))
+        _record_operational_event(cursor, "daily_risk_configured", "user", {
+            "date": today, "starting_balance": float(start_balance), "max_loss_pct": float(max_loss_pct),
+            "opening_positions_pnl_usd": opening_positions_pnl_usd or {},
+        })
+    return {"date": today, "starting_balance": float(start_balance), "max_loss_pct": float(max_loss_pct),
+            "opening_positions_pnl_usd": opening_positions_pnl_usd or {}}
+
+
+def get_daily_risk_setup() -> Optional[Dict[str, Any]]:
+    """Return the risk setup only when it was entered for the current local day."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo("Europe/Chisinau")).date().isoformat()
+    with get_db() as cursor:
+        cursor.execute(_adapt_sql("SELECT key, value FROM bot_settings WHERE key IN (?, ?, ?, ?)"),
+                       ("daily_risk_date", "daily_risk_start_balance", "daily_risk_max_loss_pct",
+                        "daily_risk_opening_positions_pnl_usd"))
+        values = {row["key"]: row["value"] for row in cursor.fetchall()}
+    if values.get("daily_risk_date") != today:
+        return None
+    try:
+        balance = float(values["daily_risk_start_balance"])
+        loss_pct = float(values["daily_risk_max_loss_pct"])
+        if balance <= 0 or not 0.1 <= loss_pct <= 5:
+            return None
+        opening = json.loads(values.get("daily_risk_opening_positions_pnl_usd", "{}") or "{}")
+        if not isinstance(opening, dict):
+            return None
+        return {"date": today, "starting_balance": balance, "max_loss_pct": loss_pct,
+                "opening_positions_pnl_usd": opening}
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def trigger_kill_switch(reason: str, force: bool = False):
     """Активирует аварийный Kill Switch на текущие сутки UTC (если не было ручного снятия)."""
-    if not force and is_kill_switch_manually_overridden():
-        logger.info(f"Kill Switch пропущен: пользователь вручную разрешил торговлю на сегодня ({reason})")
-        log_operational_event("kill_switch_activation_suppressed", "bot", {"reason": str(reason), "forced": False})
-        return
-
     today_str = datetime.now(ZoneInfo("Europe/Chisinau")).date().isoformat()
     with get_db() as cursor:
         for k, v in [
@@ -1623,14 +1718,13 @@ def trigger_kill_switch(reason: str, force: bool = False):
 
 
 def reset_kill_switch(source: str = "user"):
-    """Сбрасывает Kill Switch; только ручной сброс разрешает продолжение на сегодня."""
+    """Clears a kill switch state without suppressing a later re-trigger today."""
     today_str = datetime.now(ZoneInfo("Europe/Chisinau")).date().isoformat()
-    manual_override = source == "user"
     with get_db() as cursor:
         for k, v in [
             ("kill_switch_active", "false"),
-            ("kill_switch_manual_override", "true" if manual_override else "false"),
-            ("kill_switch_override_date", today_str if manual_override else "")
+            ("kill_switch_manual_override", "false"),
+            ("kill_switch_override_date", "")
         ]:
             sql = _adapt_sql("""
                 INSERT INTO bot_settings (key, value) VALUES (?, ?)
@@ -1638,4 +1732,4 @@ def reset_kill_switch(source: str = "user"):
             """)
             cursor.execute(sql, (k, v))
         _record_operational_event(cursor, "kill_switch_reset", source, {})
-    logger.info("🔓 Kill Switch сброшен (%s).", "ручная разблокировка до конца дня" if manual_override else "автоматический сброс")
+    logger.info("🔓 Kill Switch сброшен (%s).", source)

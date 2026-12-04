@@ -37,7 +37,6 @@ from database import (
     get_winrate_stats,
     get_today_signal_stats,
     is_kill_switch_active,
-    reset_kill_switch,
     set_bot_paused,
     is_bot_paused,
     request_retrain,
@@ -45,7 +44,9 @@ from database import (
     set_signal_entered_at,
     get_signal_level_history,
     update_signal_trade_values,
-    set_signal_position_quantity
+    set_signal_position_quantity,
+    set_daily_risk_setup,
+    get_daily_risk_setup,
 )
 
 logger = logging.getLogger(__name__)
@@ -246,7 +247,9 @@ class TelegramNotifier:
         self.last_update_id = 0
         self.is_polling = False
         self.latest_prices: Dict[str, float] = {}
+        self.latest_price_times: Dict[str, float] = {}
         self.pending_level_updates: Dict[Any, Dict[str, Any]] = {}
+        self.pending_risk_setup: Dict[Any, Dict[str, Any]] = {}
         self._widget_chat_type_checked = False
         self._widget_chat_type: Optional[str] = None
         self._widget_retry_after = 0.0
@@ -623,9 +626,20 @@ W.onEvent('chatDataChanged',()=>{try{s=JSON.parse(W.chatData||'{}');render()}cat
         )
         return True
 
-    def update_price(self, symbol: str, price: float):
-        """Кэширует последнюю цену инструмента для отображения в Статусе."""
+    def update_price(self, symbol: str, price: float, quote_at=None):
+        """Cache last candle price and its market-data timestamp."""
         self.latest_prices[symbol] = price
+        try:
+            from datetime import timezone
+            quote_dt = quote_at.to_pydatetime() if hasattr(quote_at, "to_pydatetime") else quote_at
+            if quote_dt is None or not hasattr(quote_dt, "timestamp"):
+                self.latest_price_times[symbol] = time.time()
+            else:
+                if quote_dt.tzinfo is None:
+                    quote_dt = quote_dt.replace(tzinfo=timezone.utc)
+                self.latest_price_times[symbol] = float(quote_dt.timestamp())
+        except Exception:
+            self.latest_price_times[symbol] = time.time()
 
     def send_raw_message(
         self,
@@ -1179,9 +1193,7 @@ W.onEvent('chatDataChanged',()=>{try{s=JSON.parse(W.chatData||'{}');render()}cat
 
         # 2.1 Сброс аварийного Kill Switch
         if cb_data == "action_reset_ks":
-            reset_kill_switch()
-            self.answer_callback_query(cb_id, "Kill Switch сброшен!", show_alert=True)
-            self.send_raw_message("🔓 <b>Аварийный Kill Switch сброшен вручную!</b>\nСканирование рынка и генерация сигналов разблокированы.")
+            self.answer_callback_query(cb_id, "Защиту нельзя отключить вручную. Она снимется автоматически после восстановления P/L.", show_alert=True)
             return
 
         # 3. Быстрый переход прямо к карточке сделки
@@ -1418,6 +1430,58 @@ W.onEvent('chatDataChanged',()=>{try{s=JSON.parse(W.chatData||'{}');render()}cat
         lower_text = text.lower()
         chat_id = msg.get("chat", {}).get("id")
 
+        pending_risk = self.pending_risk_setup.get(chat_id)
+        if pending_risk:
+            if lower_text in ("/cancel", "отмена", "отменить"):
+                self.pending_risk_setup.pop(chat_id, None)
+                self.send_raw_message("Настройка дневного лимита отменена. Бот остаётся на паузе.")
+                return
+            raw = re.sub(r"[\s\u00a0\u202f]", "", text).replace(",", ".")
+            try:
+                value = float(raw)
+            except ValueError:
+                value = float("nan")
+            if not math.isfinite(value):
+                self.send_raw_message("Не удалось распознать число. Введите число или /cancel.")
+                return
+            if pending_risk.get("stage") == "balance":
+                if value <= 0:
+                    self.send_raw_message("Баланс должен быть больше нуля. Введите баланс или /cancel.")
+                    return
+                pending_risk.update(stage="loss_pct", starting_balance=value)
+                self.send_raw_message(
+                    f"Баланс начала дня: <b>{value:,.2f}</b>.\n"
+                    "Теперь введите максимальную дневную просадку в процентах (от 0,1 до 5). Например: 2."
+                )
+                return
+            if not 0.1 <= value <= 5:
+                self.send_raw_message("Для защиты счёта допустимо указать от 0,1% до 5%. Введите процент или /cancel.")
+                return
+            try:
+                from risk_manager import capture_opening_position_pnl
+                opening_pnl = capture_opening_position_pnl(
+                    get_open_signals(), self.latest_prices, self.latest_price_times
+                )
+                setup = set_daily_risk_setup(
+                    pending_risk["starting_balance"], value, opening_positions_pnl_usd=opening_pnl
+                )
+            except Exception as exc:
+                logger.exception("Не удалось сохранить дневной риск-профиль")
+                self.send_raw_message(f"Не удалось сохранить настройки риска: {html.escape(str(exc))}")
+                self.pending_risk_setup.pop(chat_id, None)
+                return
+            self.pending_risk_setup.pop(chat_id, None)
+            set_bot_paused(False)
+            loss_amount = setup["starting_balance"] * setup["max_loss_pct"] / 100
+            self.send_raw_message(
+                "▶️ <b>Бот запущен с дневной защитой</b>\n\n"
+                f"Баланс на старте: <b>{setup['starting_balance']:.2f} USD</b>\n"
+                f"Лимит: <b>{setup['max_loss_pct']:.2f}%</b> (−{loss_amount:.2f} USD)\n"
+                "Kill switch учитывает закрытый фактический P/L и расчётный плавающий P/L записанных FX-позиций. "
+                "Если плавающий убыток восстановится выше лимита, генерация сигналов возобновится автоматически."
+            , reply_markup=get_main_keyboard(is_paused=False))
+            return
+
         if self._apply_level_update_message(msg):
             return
 
@@ -1551,14 +1615,25 @@ W.onEvent('chatDataChanged',()=>{try{s=JSON.parse(W.chatData||'{}');render()}cat
 
         # 4. Кнопка "▶️ Запустить бота" / "Старт"
         elif "запустить" in lower_text or lower_text in ("старт", "start", "/start"):
-            set_bot_paused(False)
-            msg_text = (
-                "▶️ <b>БОТ УСПЕШНО ЗАПУЩЕН!</b>\n\n"
-                "✅ Сканирование 5 активов возобновлено.\n"
-                "✅ Мониторинг новостей и экономический щит активны.\n"
-                "🎯 Ожидайте новых качественных сигналов высокой точности!"
-            )
-            self.send_raw_message(msg_text, reply_markup=get_main_keyboard(is_paused=False))
+            today_risk = get_daily_risk_setup()
+            if today_risk:
+                set_bot_paused(False)
+                loss_amount = today_risk["starting_balance"] * today_risk["max_loss_pct"] / 100
+                self.send_raw_message(
+                    "▶️ <b>Бот возобновил работу с уже установленной защитой</b>\n"
+                    f"Баланс начала дня: <b>{today_risk['starting_balance']:.2f} USD</b>; "
+                    f"лимит: <b>{today_risk['max_loss_pct']:.2f}% (−{loss_amount:.2f} USD)</b>.\n"
+                    "Дневной профиль нельзя изменить до следующих суток. Если Kill Switch активен, новые сигналы останутся заблокированы до автоматического восстановления."
+                , reply_markup=get_main_keyboard(is_paused=False))
+            else:
+                self.pending_risk_setup[chat_id] = {"stage": "balance"}
+                self.send_raw_message(
+                    "🛡 <b>Перед дневным запуском настроим защиту</b>\n\n"
+                    "Введите текущую стоимость счёта (Account Value / Equity) в USD, включая плавающий P/L открытых позиций. Это станет базой дня.\n"
+                    "Пример: <code>4400</code> или <code>4 400,50</code>.\n"
+                    "Следующим сообщением бот спросит допустимую просадку. До заполнения бот остаётся на паузе.\n"
+                    "Для отмены отправьте /cancel."
+                )
 
         # 5. Кнопка "🧹 Сброс сделок" / /reset
         elif "сброс" in lower_text or lower_text in ("/reset", "reset"):
@@ -1579,8 +1654,7 @@ W.onEvent('chatDataChanged',()=>{try{s=JSON.parse(W.chatData||'{}');render()}cat
 
         # 7. Сброс Kill Switch вручную / /reset_ks
         elif "kill" in lower_text or "килл" in lower_text or "разблок" in lower_text or lower_text in ("/reset_ks", "reset_ks"):
-            reset_kill_switch()
-            reply = "🔓 <b>Аварийный Kill Switch сброшен вручную!</b>\nСканирование рынка и генерация сигналов разблокированы."
+            reply = "🛡 <b>Kill Switch нельзя отключить вручную.</b> Он снимается автоматически, когда расчётный P/L открытых FX-позиций возвращается выше заданного дневного лимита и все данные актуальны."
             self.send_raw_message(reply, reply_markup=get_main_keyboard(is_bot_paused()))
 
         # 7.1 Отчет за вчера / /yesterday / вчера

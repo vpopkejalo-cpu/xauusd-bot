@@ -27,6 +27,7 @@ import os
 import math
 from http.server import ThreadingHTTPServer
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from typing import Optional
 
 from config import (
@@ -66,6 +67,9 @@ from database import (
     consume_retrain_request,
     set_signal_message_id,
     get_today_signal_stats,
+    get_today_closed_trade_risk_stats,
+    get_daily_risk_setup,
+    get_daily_risk_setup,
     get_today_symbol_signal_count,
     is_kill_switch_active,
     trigger_kill_switch,
@@ -242,6 +246,7 @@ def main():
     last_market_state = None
     symbols_without_fresh_data = set()
     last_kill_switch_alert_sent = False
+    risk_prompt_date_sent = None
     signal_guard_enabled = DEMO_SIGNAL_GUARD_ENABLED if DEMO_MODE else KILL_SWITCH_ENABLED
     logger.info(
         "Signal guard: %s (mode=%s, demo_guard=%s, live_kill_switch=%s); candle diagnostics remain enabled",
@@ -256,6 +261,20 @@ def main():
     # 7. Главный бесконечный цикл
     while running:
         try:
+            risk_setup_now = get_daily_risk_setup()
+            risk_today = datetime.now(ZoneInfo("Europe/Chisinau")).date().isoformat()
+            if not DEMO_MODE and risk_setup_now is None and risk_prompt_date_sent != risk_today:
+                try:
+                    notifier.send_raw_message(
+                        "🛡 <b>Нужна настройка риска на сегодня.</b>\n"
+                        "Новые сигналы заблокированы. Нажмите «Запустить бота», укажите баланс начала дня и лимит потерь. "
+                        "Котировки обновляются для контроля открытых позиций.",
+                        reply_markup=notifier.get_main_keyboard(is_paused=True),
+                    )
+                    risk_prompt_date_sent = risk_today
+                except Exception:
+                    logger.exception("Не удалось отправить запрос дневной настройки риска")
+
             # 0. Проверка ручной паузы пользователем
             if is_bot_paused():
                 logger.info("Бот на паузе (остановлен пользователем). Запросы к API приостановлены.")
@@ -269,21 +288,35 @@ def main():
 
             # 1. ПРОВЕРКА АВАРИЙНОГО KILL SWITCH
             daily_stats = get_today_signal_stats()
+            risk_stats = dict(daily_stats)
+            risk_stats.update(get_today_closed_trade_risk_stats())
             ks_active, ks_reason = is_kill_switch_active()
 
-            # Если Kill Switch еще не был зафиксирован в БД, оцениваем дневные показатели
-            if not ks_active and signal_guard_enabled:
-                should_trigger, trigger_reason = evaluate_kill_switch(daily_stats)
-                if should_trigger:
-                    trigger_kill_switch(trigger_reason)
-                    # Respect a manual override by checking the state actually stored in the DB.
-                    ks_active, ks_reason = is_kill_switch_active()
-                    if ks_active and not last_kill_switch_alert_sent:
-                        try:
-                            notifier.send_kill_switch_alert(trigger_reason, daily_stats)
-                            last_kill_switch_alert_sent = True
-                        except Exception as ex:
-                            logger.error(f"Не удалось отправить уведомление о Kill Switch: {ex}")
+            # Re-evaluate every cycle so drawdown protection can recover when open FX
+            # positions rebound. Only dynamic loss/data/setup blocks auto-clear.
+            daily_risk = get_daily_risk_setup()
+            should_trigger, trigger_reason = evaluate_kill_switch(
+                risk_stats, daily_risk=daily_risk, open_signals=get_open_signals(),
+                current_prices=dict(getattr(notifier, "latest_prices", {}) or {}),
+                current_price_times=dict(getattr(notifier, "latest_price_times", {}) or {}),
+            ) if signal_guard_enabled else (False, "")
+            recoverable_block = ks_reason.startswith(("DAILY_LOSS_LIMIT:", "RISK_DATA_MISSING:", "RISK_SETUP_MISSING:"))
+            if ks_active and recoverable_block and not should_trigger:
+                reset_kill_switch(source="risk_recovered")
+                ks_active, ks_reason = is_kill_switch_active()
+                log_operational_event("risk_guard_auto_recovered", "main", {
+                    "date": daily_risk.get("date") if daily_risk else None,
+                    "reason": "loss_recovered_or_risk_data_completed",
+                })
+            elif should_trigger and (not ks_active or trigger_reason != ks_reason):
+                trigger_kill_switch(trigger_reason, force=True)
+                ks_active, ks_reason = is_kill_switch_active()
+                if ks_active:
+                    try:
+                        notifier.send_kill_switch_alert(trigger_reason, risk_stats)
+                        last_kill_switch_alert_sent = True
+                    except Exception as ex:
+                        logger.error(f"Не удалось отправить уведомление о Kill Switch: {ex}")
 
             if ks_active and signal_guard_enabled:
                 logger.info(f"🛑 Ограничитель сигналов активен: {ks_reason}. Новые сигналы заблокированы; анализ свечей продолжается.")
@@ -347,7 +380,7 @@ def main():
                     }
 
                     # Кэшируем котировку для кнопки "📊 Статус Бота"
-                    notifier.update_price(sym, close_p)
+                    notifier.update_price(sym, close_p, quote_at=latest_timestamp)
 
                     # 2. Проверяем закрытие новой свечи
                     if latest_timestamp != last_processed_timestamps.get(sym):

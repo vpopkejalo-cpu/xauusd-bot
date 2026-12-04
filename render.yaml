@@ -9,6 +9,14 @@ services:
         value: 3.10.12
       - key: FOREX_ONLY
         value: "true"
+      - key: DEMO_MODE
+        value: "false"
+      - key: KILL_SWITCH_ENABLED
+        value: "true"
+      - key: KILL_SWITCH_MAX_CONSECUTIVE_LOSSES
+        value: "5"
+      - key: KILL_SWITCH_MAX_DAILY_SIGNALS
+        value: "30"
       - key: TIMEFRAME
         value: 5min
       - key: MIN_PROBABILITY

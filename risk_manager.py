@@ -17,7 +17,9 @@
 
 from datetime import datetime, timezone
 import logging
-from typing import Tuple, Dict, Any, Optional
+import math
+import time
+from typing import Tuple, Dict, Any, Optional, List
 import pandas as pd
 
 from config import (
@@ -30,7 +32,8 @@ from config import (
     ASIAN_SESSION_END_HOUR,
     KILL_SWITCH_MAX_CONSECUTIVE_LOSSES,
     KILL_SWITCH_MAX_DAILY_SIGNALS,
-    KILL_SWITCH_MAX_DAILY_LOSS
+    KILL_SWITCH_MAX_DAILY_LOSS,
+    DEMO_MODE,
 )
 
 logger = logging.getLogger(__name__)
@@ -283,7 +286,46 @@ def check_asset_trading_allowed(
     return True, "OK"
 
 
-def evaluate_kill_switch(daily_stats: Dict[str, Any]) -> Tuple[bool, str]:
+def _fx_position_pnl_usd(trade: Dict[str, Any], current_prices: Dict[str, float]) -> float:
+    symbol = str(trade.get("symbol") or "").upper().replace("_", "/")
+    entry = float(trade.get("actual_entry_price") or trade.get("entry_price") or 0)
+    quantity = float(trade.get("position_quantity") or 0)
+    price = float((current_prices or {}).get(trade.get("symbol")) or 0)
+    if entry <= 0 or quantity <= 0 or price <= 0 or not all(map(math.isfinite, (entry, quantity, price))):
+        raise ValueError("missing or invalid entry, quantity or quote")
+    move = price - entry
+    if str(trade.get("direction", "BUY")).upper() == "SELL":
+        move = -move
+    quote_pnl = move * quantity
+    pair = symbol.replace("/", "")
+    if pair.endswith("USD"):
+        return quote_pnl
+    if pair == "USDJPY":
+        return quote_pnl / price
+    raise ValueError(f"unsupported quote currency for {symbol}")
+
+
+def capture_opening_position_pnl(open_signals: List[Dict[str, Any]], current_prices: Dict[str, float],
+                                 current_price_times: Dict[str, float]) -> Dict[str, float]:
+    """Capture starting floating P/L per currently entered position for today's equity baseline."""
+    opening = {}
+    for trade in open_signals or []:
+        if not trade.get("entered_at"):
+            continue
+        quote_time = (current_price_times or {}).get(trade.get("symbol"))
+        if not quote_time or time.time() - float(quote_time) > 900:
+            raise ValueError(f"Для сделки #{trade.get('id')} нужна свежая котировка (не старше 15 минут)")
+        try:
+            opening[str(int(trade["id"]))] = _fx_position_pnl_usd(trade, current_prices or {})
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Для сделки #{trade.get('id')} проверьте фактический Entry и размер quantity") from exc
+    return opening
+
+
+def evaluate_kill_switch(daily_stats: Dict[str, Any], daily_risk: Optional[Dict[str, Any]] = None,
+                         open_signals: Optional[List[Dict[str, Any]]] = None,
+                         current_prices: Optional[Dict[str, float]] = None,
+                         current_price_times: Optional[Dict[str, float]] = None) -> Tuple[bool, str]:
     """
     Проверяет дневные показатели. Включение ограничителя решает вызывающая сторона,
     чтобы демо-режим мог блокировать сигналы, продолжая записывать анализ рынка.
@@ -301,14 +343,54 @@ def evaluate_kill_switch(daily_stats: Dict[str, Any]) -> Tuple[bool, str]:
     if total_signals >= KILL_SWITCH_MAX_DAILY_SIGNALS:
         return True, f"Достигнут дневной лимит качественных сигналов ({total_signals}/{KILL_SWITCH_MAX_DAILY_SIGNALS}). Торговля завершена до завтра."
 
-    # 3. Превышение максимального дневного убытка
-    # Не смешиваем ценовые пункты разных инструментов с денежным лимитом.
-    # Суммируется только записанный фактический результат в USD.
-    if net_pnl_usd is not None and net_pnl_usd <= -abs(KILL_SWITCH_MAX_DAILY_LOSS):
-        return True, (
-            f"Фактический дневной P/L {net_pnl_usd:.2f} USD достиг лимита "
-            f"−{abs(KILL_SWITCH_MAX_DAILY_LOSS):.2f} USD."
+    # 3. Percentage-based daily loss limit. FX floating P/L is estimated from
+    # recorded entry/size and the bot's latest quote; unknown exposure fails closed.
+    if daily_risk:
+        start_balance = float(daily_risk["starting_balance"])
+        loss_limit = start_balance * float(daily_risk["max_loss_pct"]) / 100.0
+        other_currencies = [currency for currency, count in
+                            (daily_stats.get("actual_pnl_count_by_currency") or {}).items()
+                            if currency != "USD" and int(count) > 0]
+        if other_currencies:
+            return True, ("RISK_DATA_MISSING: дневной лимит задан в USD, а закрытые сделки записаны в другой валюте "
+                          f"({', '.join(sorted(other_currencies))}). Новые сигналы заблокированы до сверки.")
+        closed_missing = int(daily_stats.get("entered_closed_missing_pnl", 0) or 0)
+        if closed_missing:
+            return True, (f"RISK_DATA_MISSING: у {closed_missing} закрытых сделок нет фактического денежного P/L. "
+                          "Заполните P/L в карточках; новые сигналы заблокированы.")
+
+        opening_positions = daily_risk.get("opening_positions_pnl_usd") or {}
+        closed_opening_baseline = sum(
+            float(opening_positions.get(str(signal_id), 0.0))
+            for signal_id in (daily_stats.get("closed_entered_ids") or [])
         )
+        floating_change_usd = 0.0
+        for trade in (open_signals or []):
+            if not trade.get("entered_at"):
+                continue
+            symbol = str(trade.get("symbol") or "").upper().replace("_", "/")
+            entry = trade.get("actual_entry_price") or trade.get("entry_price")
+            quantity = trade.get("position_quantity")
+            price = (current_prices or {}).get(trade.get("symbol"))
+            quote_time = (current_price_times or {}).get(trade.get("symbol"))
+            if not entry or not quantity or not price or not quote_time or time.time() - float(quote_time) > 900:
+                return True, (f"RISK_DATA_MISSING: у открытой сделки #{trade.get('id')} нет фактического входа, "
+                              "размера позиции или свежей котировки (не старше 15 минут). Исправьте данные; новые сигналы заблокированы.")
+            try:
+                live_pnl = _fx_position_pnl_usd(trade, current_prices or {})
+                floating_change_usd += live_pnl - float(opening_positions.get(str(int(trade["id"])), 0.0))
+            except (TypeError, ValueError, OverflowError):
+                return True, f"RISK_DATA_MISSING: некорректные данные открытой сделки #{trade.get('id')}; новые сигналы заблокированы."
+
+        realized_usd = float(net_pnl_usd or 0.0)
+        if not math.isfinite(realized_usd):
+            return True, "RISK_DATA_MISSING: не удалось рассчитать дневной денежный результат; новые сигналы заблокированы."
+        net_equity_change = realized_usd - closed_opening_baseline + floating_change_usd
+        if net_equity_change <= -loss_limit:
+            return True, (f"DAILY_LOSS_LIMIT: P/L закрытых и открытых FX-позиций {net_equity_change:.2f} USD; "
+                          f"лимит −{loss_limit:.2f} USD ({daily_risk['max_loss_pct']}% от старта).")
+    elif not DEMO_MODE:
+        return True, "RISK_SETUP_MISSING: перед запуском введите баланс начала дня и допустимый процент потерь."
 
     return False, ""
 

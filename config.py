@@ -128,12 +128,12 @@ AVERAGING_MIN_PROBABILITY = float(os.getenv("AVERAGING_MIN_PROBABILITY", "0.90")
 MAX_AVERAGING_POSITIONS = int(os.getenv("MAX_AVERAGING_POSITIONS", "1"))
 
 # Режим работы бота: DEMO_MODE = True гарантирует непрерывную работу, анализ свечей и сбор опыта
-DEMO_MODE = os.getenv("DEMO_MODE", "true").lower() in ("true", "1", "yes")
+DEMO_MODE = os.getenv("DEMO_MODE", "false").lower() in ("true", "1", "yes")
 
 # Защитный риск-менеджмент. Ограничитель демо блокирует новые сигналы,
 # сохраняя непрерывный сбор свечей и диагностик.
 DEMO_SIGNAL_GUARD_ENABLED = os.getenv("DEMO_SIGNAL_GUARD_ENABLED", "true").lower() in ("true", "1", "yes")
-KILL_SWITCH_ENABLED = os.getenv("KILL_SWITCH_ENABLED", "false").lower() in ("true", "1", "yes")
+KILL_SWITCH_ENABLED = True if not DEMO_MODE else os.getenv("KILL_SWITCH_ENABLED", "true").lower() in ("true", "1", "yes")
 KILL_SWITCH_MAX_CONSECUTIVE_LOSSES = int(os.getenv("KILL_SWITCH_MAX_CONSECUTIVE_LOSSES", "5"))
 KILL_SWITCH_MAX_DAILY_SIGNALS = int(os.getenv("KILL_SWITCH_MAX_DAILY_SIGNALS", "30"))
 KILL_SWITCH_MAX_DAILY_LOSS = float(os.getenv("KILL_SWITCH_MAX_DAILY_LOSS", "50.0"))  # фактический P/L в USD

@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 
-from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_OWNER_USER_ID
+from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_OWNER_USER_ID, DEMO_MODE
 from database import (
     close_all_open_signals,
     get_analysis_logs,
@@ -29,12 +29,13 @@ from database import (
     get_signal_events,
     get_signal_level_history,
     get_today_signal_stats,
+    get_daily_risk_setup,
     get_winrate_stats,
     get_reported_pnl_for_period,
     is_bot_paused,
     request_retrain,
-    reset_kill_switch,
     set_bot_paused,
+    set_daily_risk_setup,
     set_signal_entered_at,
     set_signal_position_quantity,
     set_signal_reported_pnl,
@@ -308,6 +309,8 @@ class MiniAppRequestHandler(BaseHTTPRequestHandler):
                     prices.setdefault(item.get("symbol"), item.get("close_price"))
                 return self._send_json(200, {
                     "paused": is_bot_paused(),
+                    "live_mode": not DEMO_MODE,
+                    "daily_risk": get_daily_risk_setup(),
                     "today": get_today_signal_stats(),
                     "yesterday": get_winrate_stats(target_date="yesterday"),
                     "week": get_winrate_stats(7),
@@ -436,16 +439,54 @@ class MiniAppRequestHandler(BaseHTTPRequestHandler):
 
             if action == "pause":
                 paused = bool(payload.get("paused"))
+                if not paused:
+                    return self._send_json(409, {"error": "Для запуска сначала введите баланс начала дня и лимит потерь"})
                 set_bot_paused(paused)
-                return self._send_json(200, {"paused": is_bot_paused(), "message": "Бот поставлен на паузу" if paused else "Бот запущен"})
+                return self._send_json(200, {"paused": is_bot_paused(), "message": "Бот поставлен на паузу"})
+
+            if action == "start_bot":
+                if get_daily_risk_setup() is not None:
+                    return self._send_json(409, {"error": "Дневной лимит уже зафиксирован. Для запуска используйте возобновление, настройки за сегодня менять нельзя."})
+                try:
+                    starting_balance = float(payload.get("starting_balance"))
+                    max_loss_pct = float(payload.get("max_loss_pct"))
+                    from risk_manager import capture_opening_position_pnl
+                    opening_pnl = capture_opening_position_pnl(
+                        get_open_signals(), self.notifier.latest_prices, self.notifier.latest_price_times
+                    )
+                    setup = set_daily_risk_setup(
+                        starting_balance, max_loss_pct, opening_positions_pnl_usd=opening_pnl
+                    )
+                except (TypeError, ValueError) as exc:
+                    return self._send_json(400, {"error": str(exc) or "Проверьте баланс и процент риска"})
+                set_bot_paused(False)
+                log_operational_event("bot_started_with_daily_risk", "telegram_mini_app", {
+                    "starting_balance": setup["starting_balance"],
+                    "max_loss_pct": setup["max_loss_pct"],
+                    "user_id": int(user.get("id", 0)),
+                })
+                return self._send_json(200, {
+                    "paused": False, "daily_risk": setup,
+                    "message": f"Бот запущен. Дневной лимит: {setup['max_loss_pct']:.2f}% "
+                               f"(−{setup['starting_balance'] * setup['max_loss_pct'] / 100:.2f} USD).",
+                })
+
+            if action == "resume_bot":
+                setup = get_daily_risk_setup()
+                if setup is None:
+                    return self._send_json(409, {"error": "Сначала введите баланс начала дня и лимит потерь"})
+                set_bot_paused(False)
+                return self._send_json(200, {
+                    "paused": False, "daily_risk": setup,
+                    "message": "Бот возобновил работу с тем же дневным лимитом. Он не изменён.",
+                })
 
             if action == "retrain":
                 request_retrain()
                 return self._send_json(200, {"message": "Запрос на переобучение передан боту"})
 
             if action == "reset_kill_switch":
-                reset_kill_switch()
-                return self._send_json(200, {"message": "Kill Switch сброшен"})
+                return self._send_json(409, {"error": "Kill Switch снимается автоматически после восстановления P/L и проверки данных по открытым позициям. Ручное отключение защиты недоступно."})
 
             if action == "reset_trades":
                 if payload.get("confirm") is not True:
