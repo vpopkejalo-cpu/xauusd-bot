@@ -395,7 +395,6 @@ def main():
                         raw_action = prediction.get("action", "HOLD")
                         session_name = get_current_trading_session_name(now_utc)
                         try:
-                            from zoneinfo import ZoneInfo
                             local_dt = now_utc.astimezone(ZoneInfo("Europe/Chisinau"))
                         except Exception:
                             local_dt = now_utc
@@ -631,7 +630,6 @@ def main():
 
                                     # Собираем исчерпывающие диагностические данные для детального анализа сделки
                                     try:
-                                        from zoneinfo import ZoneInfo
                                         local_dt = now_utc.astimezone(ZoneInfo("Europe/Chisinau"))
                                         local_time_str = local_dt.strftime("%Y-%m-%d %H:%M:%S")
                                         is_after_17 = local_dt.hour >= 17

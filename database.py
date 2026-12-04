@@ -792,12 +792,6 @@ def get_winrate_stats(
     winrate = round((wins / finished * 100), 1) if finished > 0 else 0.0
     total_pnl = sum((r["pnl"] or 0.0) for r in rows if r["status"] in ("TP_HIT", "SL_HIT"))
     actual_pnl = _summarize_actual_pnl(rows)
-    entered_closed_missing_pnl = sum(
-        1 for row in rows
-        if row.get("entered_at") and row.get("status") in ("TP_HIT", "SL_HIT", "MANUAL_CLOSE")
-        and row.get("reported_pnl") is None
-    )
-
     return {
         "period_days": period_days,
         "target_date": target_date or ("today" if period_days == 1 else None),
@@ -1535,6 +1529,11 @@ def get_today_signal_stats(target_date: Optional[str] = None) -> Dict[str, Any]:
         sym = r.get("symbol", "UNKNOWN")
         by_symbol[sym] = by_symbol.get(sym, 0) + 1
     actual_pnl = _summarize_actual_pnl(rows)
+    entered_closed_missing_pnl = sum(
+        1 for row in rows
+        if row.get("entered_at") and row.get("status") in ("TP_HIT", "SL_HIT", "MANUAL_CLOSE")
+        and row.get("reported_pnl") is None
+    )
 
     return {
         "today_date": target_d.isoformat(),
