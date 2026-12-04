@@ -13,8 +13,6 @@ services:
         value: "false"
       - key: KILL_SWITCH_ENABLED
         value: "true"
-      - key: KILL_SWITCH_MAX_CONSECUTIVE_LOSSES
-        value: "5"
       - key: KILL_SWITCH_MAX_DAILY_SIGNALS
         value: "30"
       - key: TIMEFRAME

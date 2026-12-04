@@ -11,7 +11,7 @@
 
 Ключевые механизмы защиты:
 1. Индивидуальные модели ML под каждый инструмент (разметка Triple Barrier).
-2. Аварийный Kill Switch (автоматическая заморозка торговли при серии из 3 стопов или дневной просадке).
+2. Аварийный Kill Switch (автоматическая заморозка новых сигналов по дневной просадке).
 3. Индивидуальные торговые сессии (защита от ночного азиатского распила по Nasdaq, Фунту и Газу).
 4. Фильтр трендовой активности ADX (запрет входа во флэте).
 5. Фильтр старшего тренда (EMA 200).
@@ -184,7 +184,12 @@ def main():
     logging.getLogger().addHandler(DatabaseRuntimeLogHandler())
     log_operational_event("process_started", "main", {"symbols": list(SYMBOLS), "timeframe": TIMEFRAME,
                                                         "demo_mode": DEMO_MODE, "kill_switch_enabled": KILL_SWITCH_ENABLED,
-                                                        "demo_signal_guard_enabled": DEMO_SIGNAL_GUARD_ENABLED})
+                                                        "demo_signal_guard_enabled": DEMO_SIGNAL_GUARD_ENABLED,
+                                                        "consecutive_loss_stop_enabled": False,
+                                                        "daily_signal_cap": KILL_SWITCH_MAX_DAILY_SIGNALS,
+                                                        "daily_drawdown_guard": "user_configured_percent",
+                                                        "news_filter_enabled": NEWS_FILTER_ENABLED,
+                                                        "economic_calendar_source": "BLS official calendar feed"})
 
     # 3. Запуск веб-сервера для удержания облака
     start_health_server()
@@ -247,6 +252,7 @@ def main():
     symbols_without_fresh_data = set()
     last_kill_switch_alert_sent = False
     risk_prompt_date_sent = None
+    news_exposure_alerted = set()
     signal_guard_enabled = DEMO_SIGNAL_GUARD_ENABLED if DEMO_MODE else KILL_SWITCH_ENABLED
     logger.info(
         "Signal guard: %s (mode=%s, demo_guard=%s, live_kill_switch=%s); candle diagnostics remain enabled",
@@ -255,6 +261,7 @@ def main():
         DEMO_SIGNAL_GUARD_ENABLED,
         KILL_SWITCH_ENABLED,
     )
+    logger.info("Авто-остановка после серии стопов отключена; дневной процентный лимит просадки и лимит сигналов остаются активны.")
 
     logger.info(f"Основной цикл запущен. Мониторинг каждые {POLL_INTERVAL_SECONDS} сек. 24/7.")
 
@@ -285,6 +292,40 @@ def main():
                 continue
 
             now_utc = datetime.now(timezone.utc)
+
+            # Warn once when an open FX position will remain exposed through a
+            # scheduled high-impact release. The bot does not close positions automatically.
+            open_for_news = [trade for trade in get_open_signals() if trade.get("entered_at")]
+            active_news_reasons = {}
+            for event_symbol in SYMBOLS:
+                event_active, event_reason = check_economic_calendar_shield(event_symbol, now_utc)
+                if event_active:
+                    active_news_reasons[event_reason] = True
+            for event_reason in active_news_reasons:
+                if not open_for_news:
+                    continue
+                event_day = now_utc.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+                alert_key = (event_day, event_reason)
+                if alert_key in news_exposure_alerted:
+                    continue
+                positions_text = ", ".join(
+                    f"#{trade.get('id')} {str(trade.get('symbol') or '').replace('_', '/')}"
+                    for trade in open_for_news
+                )
+                alert_id = notifier.send_raw_message(
+                    "⚠️ <b>Активно окно важной публикации.</b>\n"
+                    f"{event_reason}\n"
+                    f"Открытые позиции: {positions_text}.\n"
+                    "Новостной фильтр блокирует новые входы, но не закрывает открытые сделки. "
+                    "Оцените риск открытых позиций вручную."
+                )
+                if alert_id is not None:
+                    news_exposure_alerted.add(alert_key)
+                    log_operational_event("scheduled_news_open_positions_alerted", "main", {
+                        "event": event_reason,
+                        "positions": [{"id": trade.get("id"), "symbol": trade.get("symbol")} for trade in open_for_news],
+                        "alerted_at_utc": now_utc.isoformat(),
+                    })
 
             # 1. ПРОВЕРКА АВАРИЙНОГО KILL SWITCH
             daily_stats = get_today_signal_stats()
@@ -486,6 +527,7 @@ def main():
 
                         # 6. НОВОСТНОЙ ЩИТ (Economic Calendar Shield)
                         news_info = fetch_news_sentiment(sym)
+                        candle_diagnostics["news"] = news_info
                         if NEWS_FILTER_ENABLED and news_info["shield_active"]:
                             logger.info(f"[{sym}] НОВОСТНОЙ ЩИТ АКТИВЕН: {news_info['shield_reason']}. Блокировка.")
                             log_candle_analysis(sym, close_p, "HOLD", 0.0, "🛡 Новостной щит",
@@ -574,6 +616,24 @@ def main():
                         # FX uses Groq's pair-relative classification; keyword sentiment is
                         # retained only as diagnostic context and never drives FX direction.
                         is_forex_pair = profile.get("category") == "Forex Major"
+                        news_status = str(news_info.get("news_status", "unknown"))
+                        if (
+                            action in ("BUY", "SELL")
+                            and NEWS_FILTER_ENABLED
+                            and is_forex_pair
+                            and news_status in {"source_unavailable", "analysis_failed", "not_configured", "disabled", "unknown"}
+                        ):
+                            failure_reason = {
+                                "source_unavailable": "источник не вернул проверяемые новости",
+                                "analysis_failed": "Groq не смог завершить анализ",
+                                "not_configured": "не задан GROQ_API_KEY",
+                                "disabled": "AI-анализ новостей отключён",
+                                "unknown": "нет статуса проверки",
+                            }.get(news_status, "анализ недоступен")
+                            logger.warning("[%s] %s — %s; новый FX-сигнал заблокирован.", sym, failure_reason, news_status)
+                            action = "HOLD"
+                            outcome_label = "🛡 Новостная проверка не пройдена"
+
                         ai_news_actionable = bool(
                             NEWS_FILTER_ENABLED and is_forex_pair and news_info.get("directional_filter_applied")
                         )
@@ -699,6 +759,8 @@ def main():
                                             "cache_age_seconds": _finite_number(news_info.get("cache_age_seconds")),
                                             "article_count": int(news_info.get("article_count", 0)),
                                             "news_available": bool(news_info.get("news_available", False)),
+                                            "news_status": str(news_info.get("news_status", "unknown")),
+                                            "source_errors": news_info.get("source_errors", []),
                                             "articles": news_info.get("articles", []),
                                             "directional_filter_applied": bool(ai_news_actionable if is_forex_pair else NEWS_FILTER_ENABLED),
                                             "directional_filter_note": str(news_info.get("directional_filter_note", "")),

@@ -12,7 +12,7 @@
 1. Индивидуальные торговые сессии (активные часы по GMT).
 2. Пороги ADX для отсечения флэта / боковика.
 3. Индивидуальные параметры TP/SL по ATR с учетом специфики инструмента.
-4. Аварийный Kill Switch для защиты депозита от серийных стопов и дневной просадки.
+4. Аварийный Kill Switch для защиты депозита по дневной просадке.
 """
 
 from datetime import datetime, timezone
@@ -30,9 +30,7 @@ from config import (
     FILTER_ASIAN_SESSION,
     ASIAN_SESSION_START_HOUR,
     ASIAN_SESSION_END_HOUR,
-    KILL_SWITCH_MAX_CONSECUTIVE_LOSSES,
     KILL_SWITCH_MAX_DAILY_SIGNALS,
-    KILL_SWITCH_MAX_DAILY_LOSS,
     DEMO_MODE,
 )
 
@@ -330,20 +328,15 @@ def evaluate_kill_switch(daily_stats: Dict[str, Any], daily_risk: Optional[Dict[
     Проверяет дневные показатели. Включение ограничителя решает вызывающая сторона,
     чтобы демо-режим мог блокировать сигналы, продолжая записывать анализ рынка.
     """
-    consecutive_losses = daily_stats.get("consecutive_losses", 0)
     total_signals = daily_stats.get("total_signals", 0)
     pnl_by_currency = daily_stats.get("actual_pnl_by_currency") or {}
     net_pnl_usd = pnl_by_currency.get("USD")
 
-    # 1. Серия стоп-лоссов подряд
-    if consecutive_losses >= KILL_SWITCH_MAX_CONSECUTIVE_LOSSES:
-        return True, f"Зафиксировано {consecutive_losses} стоп-лосса подряд за день. Рыночный режим агрессивен к стратегии."
-
-    # 2. Дневной лимит выданных сигналов (ограничиваем спам и овертрейдинг)
+    # 1. Дневной лимит выданных сигналов (ограничиваем спам и овертрейдинг)
     if total_signals >= KILL_SWITCH_MAX_DAILY_SIGNALS:
         return True, f"Достигнут дневной лимит качественных сигналов ({total_signals}/{KILL_SWITCH_MAX_DAILY_SIGNALS}). Торговля завершена до завтра."
 
-    # 3. Percentage-based daily loss limit. FX floating P/L is estimated from
+    # 2. Percentage-based daily loss limit. FX floating P/L is estimated from
     # recorded entry/size and the bot's latest quote; unknown exposure fails closed.
     if daily_risk:
         start_balance = float(daily_risk["starting_balance"])

@@ -529,7 +529,7 @@ def run_full_system_check() -> Dict[str, Any]:
         f"{api_results['newsapi']['icon']} <b>{api_results['newsapi']['title']}:</b> {api_results['newsapi']['message']}",
         f"{api_results['google_rss']['icon']} <b>{api_results['google_rss']['title']}:</b> {api_results['google_rss']['message']}",
         f"{api_results['ai_mentor']['icon']} <b>{api_results['ai_mentor']['title']}:</b> {api_results['ai_mentor']['message']}",
-        f"🛡 <b>Новостной щит:</b> {'Включен (NFP/CPI фильтр)' if NEWS_FILTER_ENABLED else 'Отключен'}\n",
+        f"🛡 <b>Новостной щит:</b> {'Включён (официальный календарь BLS; AI-анализ заголовков)' if NEWS_FILTER_ENABLED else 'Отключен'}\n",
         "🧠 <b>3. РАБОТОСПОСОБНОСТЬ ВЕСОВ И МОДЕЛЕЙ ML:</b>"
     ]
     

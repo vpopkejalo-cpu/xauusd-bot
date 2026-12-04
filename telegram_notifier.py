@@ -781,7 +781,7 @@ W.onEvent('chatDataChanged',()=>{try{s=JSON.parse(W.chatData||'{}');render()}cat
             f"✅ <b>Статус:</b> {'⏸ НА ПАУЗЕ' if paused else '🟢 АКТИВЕН И СКАНИРУЕТ РЫНОК'}\n"
             f"⏱ <b>Таймфрейм:</b> {interval}\n"
             "🛡 <b>Защита риска:</b> Короткий Stop Loss (0.8 ATR), умеренный Take Profit (1.6 ATR)\n"
-            "🛡 <b>Новостной щит:</b> Активен (NFP, CPI, ФРС, запасы нефти)\n\n"
+            "🛡 <b>Новостной щит:</b> Активен (календарь BLS, Groq-анализ новостей FX)\n\n"
             "📊 <b>Отслеживаемые инструменты:</b>\n"
             f"{display_syms}\n\n"
             "📱 <b>Управление ботом доступно кнопками внизу экрана:</b>\n"
@@ -1536,7 +1536,7 @@ W.onEvent('chatDataChanged',()=>{try{s=JSON.parse(W.chatData||'{}');render()}cat
                 ks_block = f"🛑 <b>KILL SWITCH:</b> <b>АКТИВИРОВАН</b>\n<i>Причина: {ks_reason}</i>\n"
                 inline_buttons.append([{"text": "🔓 Разблокировать Kill Switch", "callback_data": "action_reset_ks"}])
             else:
-                ks_block = f"🛡 <b>Защита риска:</b> В норме (Сигналов сегодня: <b>{today_stats['total_signals']} / {KILL_SWITCH_MAX_DAILY_SIGNALS}</b>, Серия убытков: <b>{today_stats['consecutive_losses']}</b>)\n"
+                ks_block = f"🛡 <b>Защита риска:</b> В норме (Сигналов сегодня: <b>{today_stats['total_signals']} / {KILL_SWITCH_MAX_DAILY_SIGNALS}</b>, SL подряд — справочно: <b>{today_stats['consecutive_losses']}</b>)\n"
 
             inline_buttons.append([{"text": "🧹 Сбросить зависшие сделки", "callback_data": "action_reset_trades"}])
             inline_reset = {"inline_keyboard": inline_buttons}

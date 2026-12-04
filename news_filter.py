@@ -9,7 +9,7 @@
 3. Google News RSS — резервный источник, если оба API недоступны
 
 «Новостной щит» (Economic Calendar Shield) — жёсткое расписание блокировок
-во время выхода волатильных данных (NFP, CPI, ФРС, EIA).
+во время выхода волатильных данных из официального BLS-календаря и расписания EIA.
 """
 
 import re
@@ -19,6 +19,8 @@ import math
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from zoneinfo import ZoneInfo
 from typing import Dict, Any, Tuple, List, Optional
 import urllib.request
 import logging
@@ -46,6 +48,7 @@ except ImportError:
 # ─── Кэш новостей {symbol: (timestamp, result_dict)} ────────────────────────
 _news_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 CACHE_TTL_SECONDS = 900  # 15 минут — обновляем не чаще раза в 15 мин
+NEWS_MAX_AGE_HOURS = 36
 
 # ─── Маппинг активов ────────────────────────────────────────────────────────
 
@@ -235,18 +238,55 @@ def normalize_score(raw_score: float, n_articles: int) -> float:
 
 # ─── Источник 1: Finnhub ─────────────────────────────────────────────────────
 
+def _parse_published_at(value: Any) -> Optional[datetime]:
+    if value in (None, ""):
+        return None
+    try:
+        if isinstance(value, (int, float)) or str(value).strip().isdigit():
+            timestamp = float(value)
+            if timestamp > 1_000_000_000_000:
+                timestamp /= 1000.0
+            return datetime.fromtimestamp(timestamp, tz=timezone.utc)
+        text = str(value).strip()
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, TypeError, OverflowError):
+        try:
+            parsed = parsedate_to_datetime(str(value))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+
 def _scored_articles(articles: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Return the exact scored headlines and source metadata used for one sentiment result."""
     scored = []
+    seen_headlines = set()
+    now_utc = datetime.now(timezone.utc)
     for article in articles:
         headline = str(article.get("headline") or "").strip()
         text = str(article.get("score_text") or headline).strip()
         if not text:
             continue
+        published_at = article.get("published_at")
+        published_dt = _parse_published_at(published_at)
+        if published_dt is not None:
+            age_seconds = (now_utc - published_dt).total_seconds()
+            if age_seconds > NEWS_MAX_AGE_HOURS * 3600 or age_seconds < -600:
+                continue
+        normalized_headline = re.sub(r"\W+", "", headline.casefold())
+        if normalized_headline and normalized_headline in seen_headlines:
+            continue
+        if normalized_headline:
+            seen_headlines.add(normalized_headline)
         scored.append({
             "headline": headline[:300],
             "score_text_excerpt": text[:400],
-            "published_at": article.get("published_at"),
+            "published_at": published_at,
             "url": str(article.get("url") or "")[:1000],
             "score": float(score_headline(text)),
         })
@@ -254,6 +294,11 @@ def _scored_articles(articles: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]
         return None
     raw = sum(item["score"] for item in scored)
     return {"score": normalize_score(raw, len(scored)), "articles": scored, "article_count": len(scored)}
+
+
+def _empty_news_result() -> Dict[str, Any]:
+    """A successful source response with no relevant recent articles."""
+    return {"score": 0.0, "articles": [], "article_count": 0}
 
 
 def _analyze_forex_news_with_groq(symbol: str, articles: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -301,6 +346,31 @@ def _analyze_forex_news_with_groq(symbol: str, articles: List[Dict[str, Any]]) -
             "reason": "short Russian explanation grounded only in supplied article ids",
         },
     }
+    response_format = {"type": "json_object"}
+    if GROQ_MODEL in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}:
+        # GPT-OSS supports Groq strict Structured Outputs. This avoids the
+        # intermittent HTTP 400s that JSON-only mode can produce on malformed output.
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "fx_news_analysis",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "pair_bias": {"type": "string", "enum": ["BULLISH", "BEARISH", "NEUTRAL", "UNCERTAIN"]},
+                        "confidence": {"type": "integer"},
+                        "pair_relevance": {"type": "integer"},
+                        "is_actionable": {"type": "boolean"},
+                        "evidence_article_ids": {"type": "array", "items": {"type": "integer"}},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["pair_bias", "confidence", "pair_relevance", "is_actionable", "evidence_article_ids", "reason"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
     payload = {
         "model": GROQ_MODEL,
         "messages": [
@@ -308,8 +378,9 @@ def _analyze_forex_news_with_groq(symbol: str, articles: List[Dict[str, Any]]) -
             {"role": "user", "content": json.dumps(user_data, ensure_ascii=False)},
         ],
         "temperature": 0,
-        "max_tokens": 350,
-        "response_format": {"type": "json_object"},
+        "reasoning_effort": "low",
+        "max_completion_tokens": 800,
+        "response_format": response_format,
     }
     try:
         import requests
@@ -320,7 +391,12 @@ def _analyze_forex_news_with_groq(symbol: str, articles: List[Dict[str, Any]]) -
             timeout=12,
         )
         if response.status_code != 200:
-            logger.warning("Groq FX news analysis failed for %s: HTTP %s", symbol, response.status_code)
+            request_id = response.headers.get("x-request-id", "unknown")
+            error_body = (response.text or "").replace("\n", " ")[:700]
+            logger.warning(
+                "Groq FX news analysis failed: pair=%s status=%s model=%s request_id=%s response=%s",
+                symbol, response.status_code, GROQ_MODEL, request_id, error_body,
+            )
             return None
         content = response.json().get("choices", [{}])[0].get("message", {}).get("content", "")
         parsed = json.loads(content)
@@ -352,7 +428,7 @@ def _analyze_forex_news_with_groq(symbol: str, articles: List[Dict[str, Any]]) -
             "analyzed_at_utc": datetime.now(timezone.utc).isoformat(),
         }
     except Exception as exc:
-        logger.warning("Groq FX news analysis unavailable for %s: %s", symbol, type(exc).__name__)
+        logger.warning("Groq FX news analysis unavailable: pair=%s error=%s: %s", symbol, type(exc).__name__, str(exc)[:300])
         return None
 
 
@@ -375,18 +451,20 @@ def _fetch_finnhub_news(symbol: str) -> Optional[Dict[str, Any]]:
             return None
 
         articles = resp.json()
-        if not articles or not isinstance(articles, list):
+        if not isinstance(articles, list):
             return None
+        if not articles:
+            return _empty_news_result()
 
         # Finnhub не всегда даёт готовый sentiment — анализируем заголовки через наш NLP
         # Но зато источник гораздо качественнее: это Bloomberg, Reuters, CNBC — не Google News
         keywords_map = {
             "XAU/USD":  ["gold", "xau", "bullion", "precious metal"],
             "XAG/USD":  ["silver", "xag", "precious"],
-            "GBP/USD":  ["pound", "gbp", "sterling", "gbpusd"],
-            "EUR/USD":  ["euro", "eur", "ecb", "eurozone", "european central bank"],
-            "AUD/USD":  ["australian dollar", "aud", "rba", "reserve bank of australia"],
-            "USD/JPY":  ["yen", "jpy", "boj", "bank of japan", "dollar yen"],
+            "GBP/USD":  ["pound", "gbp", "sterling", "gbpusd", "bank of england", "boe", "uk economy", "uk inflation", "uk jobs", "us dollar", "federal reserve", "nonfarm", "payroll", "jobs report", "jobs data", "employment situation", "employment report", "labor market", "labour market", "unemployment", "cpi", "inflation", "fomc", "treasury yields"],
+            "EUR/USD":  ["euro", "eur", "ecb", "eurozone", "european central bank", "euro area", "us dollar", "federal reserve", "nonfarm", "payroll", "jobs report", "jobs data", "employment situation", "employment report", "labor market", "labour market", "unemployment", "cpi", "inflation", "fomc", "treasury yields"],
+            "AUD/USD":  ["australian dollar", "aud", "rba", "reserve bank of australia", "china economy", "people's bank of china", "us dollar", "federal reserve", "nonfarm", "payroll", "jobs report", "jobs data", "employment situation", "employment report", "labor market", "labour market", "unemployment", "cpi", "inflation", "fomc", "treasury yields"],
+            "USD/JPY":  ["yen", "jpy", "boj", "bank of japan", "dollar yen", "us dollar", "federal reserve", "nonfarm", "payroll", "jobs report", "jobs data", "employment situation", "employment report", "labor market", "labour market", "unemployment", "japan inflation", "japan cpi", "fomc", "treasury yields"],
             "TECH100":  ["nasdaq", "tech", "us100", "technology", "faang"],
             "BRENT":    ["oil", "crude", "brent", "opec", "petroleum"],
             "NATGAS":   ["gas", "natural gas", "lng", "henry hub"],
@@ -399,8 +477,10 @@ def _fetch_finnhub_news(symbol: str) -> Optional[Dict[str, Any]]:
             if any(kw in headline for kw in relevant_keywords):
                 relevant_articles.append(article)
 
+        # Never feed unrelated FX headlines to the pair classifier just to fill
+        # the prompt. A missing relevant headline is recorded as such.
         if not relevant_articles:
-            relevant_articles = articles[:8]
+            return _empty_news_result()
 
         result = _scored_articles([{
             "headline": article.get("headline", ""),
@@ -410,10 +490,10 @@ def _fetch_finnhub_news(symbol: str) -> Optional[Dict[str, Any]]:
         } for article in relevant_articles])
         if result:
             logger.info("[Finnhub] %s: %s статей, score=%.2f", symbol, result["article_count"], result["score"])
-        return result
+        return result or _empty_news_result()
 
     except Exception as e:
-        logger.warning(f"Ошибка Finnhub для {symbol}: {e}")
+        logger.warning("Ошибка Finnhub для %s: %s", symbol, type(e).__name__)
         return None
 
 
@@ -446,7 +526,7 @@ def _fetch_newsapi_news(symbol: str) -> Optional[Dict[str, Any]]:
         data = resp.json()
         articles = data.get("articles", [])
         if not articles:
-            return None
+            return _empty_news_result()
 
         result = _scored_articles([{
             "headline": article.get("title", ""),
@@ -456,10 +536,10 @@ def _fetch_newsapi_news(symbol: str) -> Optional[Dict[str, Any]]:
         } for article in articles[:10]])
         if result:
             logger.info("[NewsAPI] %s: %s статей, score=%.2f", symbol, result["article_count"], result["score"])
-        return result
+        return result or _empty_news_result()
 
     except Exception as e:
-        logger.warning(f"Ошибка NewsAPI для {symbol}: {e}")
+        logger.warning("Ошибка NewsAPI для %s: %s", symbol, type(e).__name__)
         return None
 
 
@@ -472,10 +552,12 @@ def _fetch_rss_news(symbol: str) -> Optional[Dict[str, Any]]:
     url = f"https://news.google.com/rss/search?q={encoded_query}&hl=en-US&gl=US&ceid=US:en"
 
     articles = []
+    fetch_succeeded = False
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible)"})
         with urllib.request.urlopen(req, timeout=8) as resp:
             root = ET.fromstring(resp.read())
+            fetch_succeeded = True
             for item in root.findall(".//item")[:10]:
                 title_elem = item.find("title")
                 desc_elem = item.find("description")
@@ -494,48 +576,144 @@ def _fetch_rss_news(symbol: str) -> Optional[Dict[str, Any]]:
     except Exception as e:
         logger.warning(f"Ошибка Google RSS для {symbol}: {e}")
 
+    if not fetch_succeeded:
+        return None
     result = _scored_articles(articles[:10])
     if result:
         logger.info("[Google RSS] %s: %s статей, score=%.2f", symbol, result["article_count"], result["score"])
-    return result
+    return result or _empty_news_result()
 
 
 # ─── Экономический календарь (жёсткое расписание) ───────────────────────────
 
+BLS_CALENDAR_URL = "https://www.bls.gov/schedule/news_release/bls.ics"
+BLS_CALENDAR_TTL_SECONDS = 6 * 60 * 60
+BLS_CALENDAR_RETRY_SECONDS = 15 * 60
+BLS_CALENDAR_MAX_STALE_SECONDS = 24 * 60 * 60
+_bls_calendar_cache: Dict[str, Any] = {"fetched_at": 0.0, "last_attempt": 0.0, "events": []}
+
+
+def _parse_bls_ical_events(calendar_text: str) -> List[Dict[str, Any]]:
+    """Parse relevant BLS release DTSTART/SUMMARY fields without extra packages."""
+    unfolded = re.sub(r"\r?\n[ \t]", "", calendar_text)
+    relevant_names = (
+        "employment situation",
+        "consumer price index",
+        "producer price index",
+        "employment cost index",
+        "job openings and labor turnover",
+    )
+    events = []
+    for block in re.findall(r"BEGIN:VEVENT(.*?)END:VEVENT", unfolded, flags=re.S):
+        fields = {}
+        for line in block.splitlines():
+            if ":" not in line:
+                continue
+            field, value = line.split(":", 1)
+            name = field.split(";", 1)[0].upper()
+            if name in {"DTSTART", "SUMMARY"}:
+                fields[name] = (field, value.strip())
+        if "DTSTART" not in fields or "SUMMARY" not in fields:
+            continue
+        summary = fields["SUMMARY"][1].replace(r"\,", ",").strip()
+        if not any(name in summary.casefold() for name in relevant_names):
+            continue
+
+        field, value = fields["DTSTART"]
+        if len(value) == 8:
+            continue  # all-day events are not reliable release timestamps
+        try:
+            if value.endswith("Z"):
+                event_time = datetime.strptime(value, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            else:
+                event_time = datetime.strptime(value[:15], "%Y%m%dT%H%M%S")
+                tz_match = re.search(r"TZID=([^;:]+)", field, flags=re.I)
+                tz_name = tz_match.group(1).strip('"') if tz_match else "America/New_York"
+                event_time = event_time.replace(tzinfo=ZoneInfo(tz_name))
+        except (ValueError, KeyError):
+            continue
+        events.append({"summary": summary, "time": event_time.astimezone(timezone.utc)})
+    return events
+
+
+def _get_bls_release_events() -> Optional[List[Dict[str, Any]]]:
+    now = time.time()
+    fetched_at = float(_bls_calendar_cache.get("fetched_at", 0.0))
+    cache_age = now - fetched_at
+    if cache_age < BLS_CALENDAR_TTL_SECONDS:
+        return list(_bls_calendar_cache.get("events") or [])
+    if now - float(_bls_calendar_cache.get("last_attempt", 0.0)) < BLS_CALENDAR_RETRY_SECONDS:
+        cached = _bls_calendar_cache.get("events") or []
+        return list(cached) if cached and cache_age <= BLS_CALENDAR_MAX_STALE_SECONDS else None
+
+    _bls_calendar_cache["last_attempt"] = now
+    try:
+        request = urllib.request.Request(BLS_CALENDAR_URL, headers={"User-Agent": "MyTrader/1.0 (economic calendar)"})
+        with urllib.request.urlopen(request, timeout=6) as response:
+            body = response.read(2_000_000).decode("utf-8", errors="replace")
+        events = _parse_bls_ical_events(body)
+        if not events:
+            raise ValueError("BLS calendar returned no recognized release events")
+        _bls_calendar_cache.update({"fetched_at": now, "last_attempt": now, "events": events})
+        logger.info("BLS calendar refreshed: %s relevant release events", len(events))
+        return list(events)
+    except Exception as exc:
+        logger.warning("BLS economic calendar unavailable: %s: %s", type(exc).__name__, str(exc)[:250])
+        cached = _bls_calendar_cache.get("events") or []
+        if cached and cache_age <= BLS_CALENDAR_MAX_STALE_SECONDS:
+            age_hours = cache_age / 3600.0
+            logger.warning("Using cached BLS calendar (age %.1f hours)", age_hours)
+            return list(cached)
+        return None
+
 def check_economic_calendar_shield(symbol: str, check_time: datetime = None) -> Tuple[bool, str]:
     """
-    Блокирует торговлю в периоды выхода сверхволатильных данных.
-    Это надёжнее новостного анализа — расписание не меняется.
+    Блокирует новые входы в известных повторяющихся окнах макро-релизов.
+    Для USD FX-пар используются официальные даты релизов BLS (NFP, CPI, PPI,
+    ECI и JOLTS). При недоступности календаря остаётся резервное правило NFP.
     """
     if check_time is None:
         check_time = datetime.now(timezone.utc)
+    elif check_time.tzinfo is None:
+        check_time = check_time.replace(tzinfo=timezone.utc)
 
-    weekday = check_time.weekday()  # 0=Пн, 2=Ср, 4=Пт
-    hour = check_time.hour
-    minute = check_time.minute
+    symbol = symbol.upper().replace("_", "/")
+    new_york_time = check_time.astimezone(ZoneInfo("America/New_York"))
+    if symbol in FOREX_PAIRS and "USD" in symbol:
+        calendar_events = _get_bls_release_events()
+        if calendar_events is not None:
+            now_utc = check_time.astimezone(timezone.utc)
+            for event in calendar_events:
+                minutes_from_event = (now_utc - event["time"]).total_seconds() / 60.0
+                if -30 <= minutes_from_event <= 30:
+                    local_event_time = event["time"].astimezone(ZoneInfo("America/New_York"))
+                    return True, (
+                        f"Публикация BLS: {event['summary']} "
+                        f"({local_event_time:%Y-%m-%d %H:%M} America/New_York); блокировка −30/+30 минут"
+                    )
 
-    # 1. Запасы нефти EIA (Среда 14:30 GMT) — ±30 мин
-    if symbol.upper() in ("BRENT", "XBR/USD", "BNO") and weekday == 2:
-        if (hour == 14 and minute >= 10) or (hour == 15 and minute <= 10):
-            return True, "Публикация отчёта по запасам нефти EIA (Среда 14:30 GMT)"
+        # The first-Friday fallback protects NFP if the BLS feed cannot be fetched.
+        if calendar_events is None:
+            if new_york_time.weekday() == 4 and new_york_time.day <= 7:
+                event_local = new_york_time.replace(hour=8, minute=30, second=0, microsecond=0)
+                minutes_from_event = (new_york_time - event_local).total_seconds() / 60.0
+                if -30 <= minutes_from_event <= 30:
+                    return True, "Резервное окно NFP: первая пятница месяца, 08:30 America/New_York; блокировка −30/+30 минут"
+            return True, "Не удалось проверить официальный календарь BLS; новые USD FX-входы заблокированы до восстановления календаря"
 
-    # 2. Запасы природного газа EIA (Четверг 14:30 GMT)
-    if symbol.upper() in ("NATGAS", "NG=F") and weekday == 3:
-        if (hour == 14 and minute >= 10) or (hour == 15 and minute <= 10):
-            return True, "Публикация отчёта по запасам газа EIA (Четверг 14:30 GMT)"
+    event_local = None
+    event_reason = ""
+    if symbol in ("BRENT", "XBR/USD", "BNO") and new_york_time.weekday() == 2:
+        event_local = new_york_time.replace(hour=10, minute=30, second=0, microsecond=0)
+        event_reason = "Еженедельный отчёт EIA по запасам нефти (10:30 America/New_York)"
+    elif symbol in ("NATGAS", "NG=F") and new_york_time.weekday() == 3:
+        event_local = new_york_time.replace(hour=10, minute=30, second=0, microsecond=0)
+        event_reason = "Еженедельный отчёт EIA по запасам газа (10:30 America/New_York)"
 
-    # 3. Макростатистика США: NFP (пятница), CPI, PPI (13:30 GMT ±20 мин)
-    if hour == 13 and 20 <= minute <= 50:
-        return True, "Окно публикации макростатистики США (CPI/NFP/PPI — 13:30 GMT)"
-
-    # 4. Решение ФРС (FOMC — Среда 19:00 GMT)
-    if weekday == 2 and hour == 19:
-        return True, "Окно решений Федеральной резервной системы (ФРС, 19:00 GMT)"
-
-    # 5. Выступления председателя ФРС (Среда/Четверг 15:00–16:30 GMT)
-    if weekday in (2, 3) and hour in (15, 16):
-        if not (weekday == 3 and hour == 16 and minute > 30):
-            return True, "Окно выступлений председателя ФРС (Powell speech)"
+    if event_local is not None:
+        minutes_from_event = (new_york_time - event_local).total_seconds() / 60.0
+        if -30 <= minutes_from_event <= 30:
+            return True, f"Окно высокой волатильности: {event_reason}; блокировка −30/+30 минут"
 
     return False, "Спокойный новостной фон"
 
@@ -574,20 +752,44 @@ def fetch_news_sentiment(symbol: str) -> Dict[str, Any]:
 
     source = "unavailable"
     scored_news: Dict[str, Any] = {}
+    source_errors = []
+    successful_empty_sources = []
     for source_name, fetcher in source_fetchers:
         try:
             scored_news = fetcher(symbol) or {}
         except Exception as exc:
-            logger.warning("Не удалось получить новости из %s для %s: %s", source_name, symbol, exc)
+            logger.warning("Не удалось получить новости из %s для %s: %s", source_name, symbol, type(exc).__name__)
             scored_news = {}
         if scored_news.get("articles"):
             source = source_name
             break
+        if scored_news:
+            successful_empty_sources.append(source_name)
+        else:
+            source_errors.append(source_name)
+
+    if scored_news.get("articles"):
+        news_status = "headlines_available"
+    elif source_errors:
+        news_status = "source_unavailable"
+    else:
+        news_status = "no_headlines"
+        if successful_empty_sources:
+            source = successful_empty_sources[-1]
 
     text_sentiment_score = float(scored_news.get("score", 0.0))
     articles = list(scored_news.get("articles") or [])
-    ai_pair_analysis = _analyze_forex_news_with_groq(symbol, articles) if symbol in FOREX_PAIRS else None
     is_forex = symbol in FOREX_PAIRS
+    ai_pair_analysis = None
+    if is_forex:
+        if not NEWS_FILTER_ENABLED or not GROQ_NEWS_ANALYSIS_ENABLED:
+            news_status = "disabled"
+        elif not GROQ_API_KEY:
+            news_status = "not_configured"
+        elif articles:
+            ai_pair_analysis = _analyze_forex_news_with_groq(symbol, articles)
+            news_status = "analyzed" if ai_pair_analysis else "analysis_failed"
+
     score = (float(ai_pair_analysis.get("score", 0.0)) if ai_pair_analysis else 0.0) if is_forex else text_sentiment_score
     # The displayed headline now comes from the same article set used by sentiment scoring.
     top_headline = str(articles[0].get("headline") or "Рыночный фон стабилен") if articles else "Нет доступных новостных заголовков"
@@ -639,5 +841,16 @@ def fetch_news_sentiment(symbol: str) -> Dict[str, Any]:
         "shield_reason": shield_reason,
     }
 
+    result["news_status"] = news_status
+    result["source_errors"] = source_errors
+    if is_forex:
+        logger.info(
+            "FX news result: pair=%s status=%s source=%s articles=%s bias=%s confidence=%s relevance=%s actionable=%s",
+            symbol, news_status, source, len(articles),
+            ai_pair_analysis.get("pair_bias") if ai_pair_analysis else "n/a",
+            ai_pair_analysis.get("confidence") if ai_pair_analysis else "n/a",
+            ai_pair_analysis.get("pair_relevance") if ai_pair_analysis else "n/a",
+            ai_pair_analysis.get("is_actionable") if ai_pair_analysis else False,
+        )
     _news_cache[symbol] = (now, result)
     return result
